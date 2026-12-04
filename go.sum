@@ -60,8 +60,8 @@ github.com/aws/aws-sdk-go-v2/credentials v1.3.1/go.mod h1:r0n73xwsIVagq8RsxmZbGS
 github.com/aws/aws-sdk-go-v2/credentials v1.21.5 h1:Jc81YgP1HASD9WEfYcZlv4v3hBFgjsPvhEC3KFvoPPc=
 github.com/aws/aws-sdk-go-v2/credentials v1.21.5/go.mod h1:pocCtlNZjN5obeULq1nBtiUwER1I/eUOCc3mOWVB4Qs=
 github.com/aws/aws-sdk-go-v2/feature/ec2/imds v1.3.0/go.mod h1:2LAuqPx1I6jNfaGDucWfA2zqQCYCOMCDHiCOciALyNw=
-github.com/aws/aws-sdk-go-v2/feature/ec2/imds v1.20.11 h1:X02TWwl2Dl5+McRWMcLCss+xu/TQW6f+nhW01zK3F+I=
-github.com/aws/aws-sdk-go-v2/feature/ec2/imds v1.20.11/go.mod h1:RSXLfa6vJ3Ed7lRNqaB/bkO0LeyiedfSdQ/77z0j0+o=
+github.com/aws/aws-sdk-go-v2/feature/ec2/imds v1.20.12 h1:iVrZnlJUz886rp/2yOWxK+AbtR8ZwVNVO2kE3//Bgc8=
+github.com/aws/aws-sdk-go-v2/feature/ec2/imds v1.20.12/go.mod h1:fLzXWXb9TJfRF5BzXeQaX6FInXezaQq8Uz0BRmMGuUE=
 github.com/aws/aws-sdk-go-v2/feature/s3/manager v1.3.2/go.mod h1:qaqQiHSrOUVOfKe6fhgQ6UzhxjwqVW8aHNegd6Ws4w4=
 github.com/aws/aws-sdk-go-v2/internal/configsources v1.5.15 h1:Y0fe1Hcly/OSHtSWzuQrXGt3RtRjso063UbwZgyCHyQ=
 github.com/aws/aws-sdk-go-v2/internal/configsources v1.5.15/go.mod h1:52lvlO6umU2TRGxZJfCtjOR6xnbJotZD11mmzhJLQzI=
