@@ -152,7 +152,7 @@ specification:
     ### Writes and delivery
 
     Every batch the SDK hands to the destination (`sdk.batch.size` records, or
-    fewer after `sdk.batch.delay`; one record per batch by default) is written
+    fewer after `sdk.batch.delay`; defaults: 1000 records, 1s) is written
     with one `PutObject` per object, and the records are acknowledged only after
     `PutObject` succeeded. Delivery is at-least-once: a batch that is retried
     after a failure or a restart is written again as a new object, so a reader
