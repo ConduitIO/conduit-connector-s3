@@ -567,6 +567,8 @@ func TestSource_MinIO(t *testing.T) {
 		config.ConfigKeyAWSEndpoint:        endpoint,
 		config.ConfigKeyAWSPathStyle:       "true",
 		source.ConfigKeyPollingPeriod:      "100ms",
+		// The test bucket is unversioned; the refusal is covered by TestMinIO_Versioning*.
+		source.ConfigKeyAllowUnversionedBucket: "true",
 	}
 
 	client := newEndpointS3Client(t, cfg)
@@ -865,6 +867,9 @@ func parseIntegrationConfig() (map[string]string, error) {
 		config.ConfigKeyAWSSecretAccessKey: awsSecretAccessKey,
 		config.ConfigKeyAWSRegion:          awsRegion,
 		source.ConfigKeyPollingPeriod:      "100ms",
+		// Real-AWS test buckets are not necessarily versioned; the refusal is
+		// covered by TestMinIO_Versioning* and TestOpen_Versioning.
+		source.ConfigKeyAllowUnversionedBucket: "true",
 	}, nil
 }
 

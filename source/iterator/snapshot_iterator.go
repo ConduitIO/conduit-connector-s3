@@ -62,6 +62,8 @@ type SnapshotConfig struct {
 	MultipartHold       bool
 	MaxTrackedUploads   int
 	MaxPendingUploadAge time.Duration
+	// AllowMissedUploads: see CDCConfig.AllowMissedUploads.
+	AllowMissedUploads bool
 	// Now is the host clock; nil means time.Now.
 	Now func() time.Time
 }
@@ -159,7 +161,7 @@ func (w *SnapshotIterator) start(ctx context.Context) error {
 		return versionInSecond(ctx, w.client, w.cfg.Bucket, aws.ToString(u.Key), *u.Initiated)
 	}
 	cut, tracked, err := cutAndTrack(t0, w.cfg.Lookback, tu, uploads, nil,
-		trackOpts{MaxTracked: w.cfg.MaxTrackedUploads, MaxAge: w.cfg.MaxPendingUploadAge, Conflict: conflict}, w.log)
+		trackOpts{MaxTracked: w.cfg.MaxTrackedUploads, MaxAge: w.cfg.MaxPendingUploadAge, AllowMissed: w.cfg.AllowMissedUploads, Conflict: conflict}, w.log)
 	if err != nil {
 		return err
 	}

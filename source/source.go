@@ -23,6 +23,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
 	"github.com/conduitio/conduit-commons/lang"
 	"github.com/conduitio/conduit-commons/opencdc"
@@ -103,6 +104,9 @@ func (s *Source) Open(ctx context.Context, rp opencdc.Position) error {
 	if err := s.probeListings(ctx); err != nil {
 		return err
 	}
+	if err := s.checkVersioning(ctx); err != nil {
+		return err
+	}
 
 	s.iterator, err = iterator.NewCombinedIterator(ctx, iterator.CombinedConfig{
 		Bucket:                 s.config.AWSBucket,
@@ -112,6 +116,7 @@ func (s *Source) Open(ctx context.Context, rp opencdc.Position) error {
 		MultipartHold:          s.config.MultipartHold,
 		MaxTrackedUploads:      s.config.MaxTrackedUploads,
 		MaxPendingUploadAge:    s.config.MaxPendingUploadAge,
+		AllowMissedUploads:     s.config.AllowMissedUploads,
 		MaxEarlyObjects:        s.config.MaxEarlyObjects,
 		MaxSettledBytesPerPoll: int64(s.config.MaxSettledBytesPerPoll),
 	}, s.client, rp)
@@ -160,6 +165,18 @@ func (s *Source) Ack(ctx context.Context, position opencdc.Position) error {
 // not support listing-based change capture.
 var ErrStoreUnsupported = errors.New("s3.source.store_unsupported")
 
+// ErrBucketUnversioned is the stable error code of a source opened on a bucket
+// whose versioning is not enabled (never enabled, or suspended). Change capture
+// reads the versions listing: without versions a delete is never reported and
+// an overwrite is reported as a create.
+var ErrBucketUnversioned = errors.New("s3.source.bucket_unversioned")
+
+// ErrVersioningUnverifiable is the stable error code of a source that could
+// not read the bucket's versioning state (permission denied, or the store does
+// not answer GetBucketVersioning), so it cannot tell whether change capture is
+// safe.
+var ErrVersioningUnverifiable = errors.New("s3.source.versioning_unverifiable")
+
 func (s *Source) logLookbackWarnings(ctx context.Context) {
 	lb := s.config.LookbackPeriod
 	log := sdk.Logger(ctx).Warn().Dur(ConfigKeyLookbackPeriod, lb)
@@ -199,7 +216,7 @@ func (s *Source) probeListings(ctx context.Context) error {
 		switch apiCode(err) {
 		case "NotImplemented", "MethodNotAllowed", "InvalidRequest":
 			return fmt.Errorf("%w: the store does not support ListObjectVersions (%s), which change capture needs; tested stores are AWS S3 and MinIO: %w", ErrStoreUnsupported, apiCode(err), err)
-		case "AccessDenied":
+		case codeAccessDenied:
 			return fmt.Errorf("listing object versions was denied; grant s3:ListBucketVersions on bucket %q: %w", s.config.AWSBucket, err)
 		}
 		return fmt.Errorf("could not list object versions: %w", err)
@@ -211,7 +228,7 @@ func (s *Source) probeListings(ctx context.Context) error {
 		Bucket: aws.String(s.config.AWSBucket), Prefix: aws.String(s.config.Prefix), MaxUploads: aws.Int32(1),
 	})
 	if err != nil {
-		if apiCode(err) == "AccessDenied" {
+		if apiCode(err) == codeAccessDenied {
 			return fmt.Errorf("%w: listing in-progress multipart uploads under %q was denied; grant s3:ListBucketMultipartUploads, or set %s to false (lossy for multipart uploads longer than %s): %w",
 				iterator.ErrMultipartListingDenied, s.config.Prefix, ConfigKeyMultipartHold, ConfigKeyLookbackPeriod, err)
 		}
@@ -220,10 +237,56 @@ func (s *Source) probeListings(ctx context.Context) error {
 	return nil
 }
 
+// codeAccessDenied is the S3 error code of a missing permission.
+const codeAccessDenied = "AccessDenied"
+
 func apiCode(err error) string {
 	var apiErr smithy.APIError
 	if errors.As(err, &apiErr) {
 		return apiErr.ErrorCode()
 	}
 	return ""
+}
+
+// checkVersioning verifies at Open that the bucket has versioning enabled.
+// Every source runs change capture once its snapshot is done, and on an
+// unversioned bucket (or a suspended one, where new writes replace the null
+// version) change capture misreports: a delete is never emitted and an
+// overwrite is emitted as a create.
+//
+// Invariant 6: a silently changed event type is not acceptable, so Open fails
+// closed. When it cannot tell whether the bucket is versioned, it also stops.
+// cdc.allowUnversionedBucket accepts the loss; the check still runs then, to
+// warn only when it applies, but its failure does not stop Open.
+// guard: unversioned-bucket-refused tests=TestOpen_Versioning
+func (s *Source) checkVersioning(ctx context.Context) error {
+	out, err := s.client.GetBucketVersioning(ctx, &s3.GetBucketVersioningInput{Bucket: aws.String(s.config.AWSBucket)})
+	if err != nil {
+		err = s.auth.Scrub(ctx, err)
+		if s.config.AllowUnversionedBucket {
+			sdk.Logger(ctx).Warn().Str("code", "s3.source.versioning_unverified").Str("error_code", apiCode(err)).
+				Msg("cdc.allowUnversionedBucket is true and the bucket's versioning could not be read: if the bucket is not versioned, deletes are not captured and overwrites are emitted as creates")
+			return nil
+		}
+		if apiCode(err) == codeAccessDenied {
+			return fmt.Errorf("%w: reading the versioning state of bucket %q was denied; grant s3:GetBucketVersioning, or set %s=true to run without the check (deletes and updates are lost on an unversioned bucket): %w",
+				ErrVersioningUnverifiable, s.config.AWSBucket, ConfigKeyAllowUnversionedBucket, err)
+		}
+		return fmt.Errorf("%w: could not read the versioning state of bucket %q (GetBucketVersioning); set %s=true to run without the check (deletes and updates are lost on an unversioned bucket): %w",
+			ErrVersioningUnverifiable, s.config.AWSBucket, ConfigKeyAllowUnversionedBucket, err)
+	}
+	if out.Status == types.BucketVersioningStatusEnabled {
+		return nil
+	}
+	state := "not enabled"
+	if out.Status == types.BucketVersioningStatusSuspended {
+		state = "suspended"
+	}
+	if s.config.AllowUnversionedBucket {
+		sdk.Logger(ctx).Warn().Str("code", "s3.source.unversioned_bucket_allowed").Str("versioning", state).
+			Msg("cdc.allowUnversionedBucket is true and the bucket's versioning is " + state + ": deletes are not captured and overwrites are emitted as creates")
+		return nil
+	}
+	return fmt.Errorf("%w: versioning of bucket %q is %s, so change capture would never report a delete and would report an overwrite as a create; enable versioning on the bucket, or set %s=true to accept that",
+		ErrBucketUnversioned, s.config.AWSBucket, state, ConfigKeyAllowUnversionedBucket)
 }

@@ -40,6 +40,11 @@ type probeStore struct {
 	versionsCode   string
 	uploadsStatus  int
 	uploadsCode    string
+	// versioning is the Status GetBucketVersioning answers: "" means the
+	// default, Enabled; "none" answers an empty configuration (never enabled).
+	versioning       string
+	versioningStatus int
+	versioningCode   string
 }
 
 func (p *probeStore) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -53,6 +58,23 @@ func (p *probeStore) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.Method == http.MethodHead:
 		w.WriteHeader(http.StatusOK)
+	case q.Has("versioning"):
+		if p.versioningStatus != 0 {
+			fail(p.versioningStatus, p.versioningCode)
+			return
+		}
+		status := p.versioning
+		switch status {
+		case "":
+			status = "Enabled"
+		case "none":
+			status = ""
+		}
+		body := `<?xml version="1.0"?><VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">`
+		if status != "" {
+			body += `<Status>` + status + `</Status>`
+		}
+		_, _ = io.WriteString(w, body+`</VersioningConfiguration>`)
 	case q.Has("versions"):
 		if p.versionsStatus != 0 {
 			fail(p.versionsStatus, p.versionsCode)
@@ -144,5 +166,51 @@ func TestOpen_Probes(t *testing.T) {
 		logs, err := openAgainst(t, &probeStore{}, map[string]string{source.ConfigKeyLookbackPeriod: "30s"})
 		is.NoErr(err)
 		is.True(!strings.Contains(logs, "s3.source.lookback_short"))
+	})
+}
+
+// Every source runs change capture after its snapshot, and change capture on
+// a bucket without versioning never reports a delete and reports an overwrite
+// as a create (Invariant 6), so Open refuses such a bucket with a stable code,
+// unless cdc.allowUnversionedBucket says so.
+func TestOpen_Versioning(t *testing.T) {
+	t.Run("enabled passes", func(t *testing.T) {
+		is := is.New(t)
+		logs, err := openAgainst(t, &probeStore{versioning: "Enabled"}, nil)
+		is.NoErr(err)
+		is.True(!strings.Contains(logs, "s3.source.unversioned_bucket_allowed"))
+	})
+	for _, state := range []string{"none", "Suspended"} {
+		t.Run(state+" is refused with the code and both fixes", func(t *testing.T) {
+			is := is.New(t)
+			_, err := openAgainst(t, &probeStore{versioning: state}, nil)
+			is.True(errors.Is(err, source.ErrBucketUnversioned))
+			is.True(strings.Contains(err.Error(), source.ConfigKeyAllowUnversionedBucket))
+			is.True(strings.Contains(err.Error(), "enable versioning"))
+		})
+		t.Run(state+" with the opt-in opens and warns", func(t *testing.T) {
+			is := is.New(t)
+			logs, err := openAgainst(t, &probeStore{versioning: state}, map[string]string{source.ConfigKeyAllowUnversionedBucket: "true"})
+			is.NoErr(err)
+			is.True(strings.Contains(logs, "s3.source.unversioned_bucket_allowed"))
+		})
+	}
+	t.Run("denied fails closed and names the permission", func(t *testing.T) {
+		is := is.New(t)
+		_, err := openAgainst(t, &probeStore{versioningStatus: 403, versioningCode: "AccessDenied"}, nil)
+		is.True(errors.Is(err, source.ErrVersioningUnverifiable))
+		is.True(strings.Contains(err.Error(), "s3:GetBucketVersioning"))
+		is.True(strings.Contains(err.Error(), source.ConfigKeyAllowUnversionedBucket))
+	})
+	t.Run("denied with the opt-in opens and warns", func(t *testing.T) {
+		is := is.New(t)
+		logs, err := openAgainst(t, &probeStore{versioningStatus: 403, versioningCode: "AccessDenied"}, map[string]string{source.ConfigKeyAllowUnversionedBucket: "true"})
+		is.NoErr(err)
+		is.True(strings.Contains(logs, "s3.source.versioning_unverified"))
+	})
+	t.Run("a store that cannot answer fails closed", func(t *testing.T) {
+		is := is.New(t)
+		_, err := openAgainst(t, &probeStore{versioningStatus: 501, versioningCode: "NotImplemented"}, nil)
+		is.True(errors.Is(err, source.ErrVersioningUnverifiable))
 	})
 }

@@ -292,6 +292,7 @@ func TestSnapshot_TracksOldUploadsAndHoldsOnOverflow(t *testing.T) {
 	st.put("z-last", tNow.Add(-3*time.Hour), `"z"`)      // makes the first page truncated
 	cfg := snapCfg()
 	cfg.MaxTrackedUploads = 2
+	cfg.AllowMissedUploads = true // "stale" is released only with the opt-in; TestSnapshot_StaleUploadFailsClosed
 	cfg.Now = func() time.Time { return tNow }
 	it := NewSnapshotIterator(cfg, st.client(), nil, nil)
 	ctx := context.Background()
@@ -455,4 +456,19 @@ func TestCombined_PositionKinds(t *testing.T) {
 		is.True(!c2.HasNext(ctx))
 		is.True(c2.cdcIterator != nil && c2.snapshotIterator == nil)
 	})
+}
+
+// Without cdc.allowMissedUploads a snapshot that finds an upload older than
+// maxPendingUploadAge it cannot track stops with ErrUploadPastMaxAge instead of
+// releasing it (its object would be missed).
+func TestSnapshot_StaleUploadFailsClosed(t *testing.T) {
+	is := is.New(t)
+	st := newSnapStore(tNow)
+	st.uploads = []snapUpload{{"stale", tNow.Add(-48 * time.Hour)}}
+	cfg := snapCfg()
+	cfg.Now = func() time.Time { return tNow }
+	it := NewSnapshotIterator(cfg, st.client(), nil, nil)
+	_, err := it.Next(context.Background())
+	is.True(errors.Is(err, ErrUploadPastMaxAge))
+	is.True(strings.Contains(err.Error(), "cdc.allowMissedUploads"))
 }

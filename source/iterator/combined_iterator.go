@@ -40,6 +40,7 @@ type CombinedConfig struct {
 	MultipartHold          bool
 	MaxTrackedUploads      int
 	MaxPendingUploadAge    time.Duration
+	AllowMissedUploads     bool
 	MaxEarlyObjects        int
 	MaxSettledBytesPerPoll int64
 }
@@ -95,7 +96,7 @@ func (c *CombinedIterator) snapshotConfig() SnapshotConfig {
 	return SnapshotConfig{
 		Bucket: c.cfg.Bucket, Prefix: c.cfg.Prefix, Lookback: c.cfg.Lookback,
 		MultipartHold: c.cfg.MultipartHold, MaxTrackedUploads: c.cfg.MaxTrackedUploads,
-		MaxPendingUploadAge: c.cfg.MaxPendingUploadAge,
+		MaxPendingUploadAge: c.cfg.MaxPendingUploadAge, AllowMissedUploads: c.cfg.AllowMissedUploads,
 	}
 }
 
@@ -103,7 +104,7 @@ func (c *CombinedIterator) cdcConfig() CDCConfig {
 	return CDCConfig{
 		Bucket: c.cfg.Bucket, Prefix: c.cfg.Prefix, PollingPeriod: c.cfg.PollingPeriod, Lookback: c.cfg.Lookback,
 		MultipartHold: c.cfg.MultipartHold, MaxTrackedUploads: c.cfg.MaxTrackedUploads,
-		MaxPendingUploadAge: c.cfg.MaxPendingUploadAge, MaxEarlyObjects: c.cfg.MaxEarlyObjects,
+		MaxPendingUploadAge: c.cfg.MaxPendingUploadAge, AllowMissedUploads: c.cfg.AllowMissedUploads, MaxEarlyObjects: c.cfg.MaxEarlyObjects,
 		MaxSettledBytesPerPoll: c.cfg.MaxSettledBytesPerPoll,
 	}
 }

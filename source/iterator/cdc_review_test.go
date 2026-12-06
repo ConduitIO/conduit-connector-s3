@@ -213,12 +213,14 @@ func TestCDC_HeldUploadReleasedAtMaxAgeIsStillTracked(t *testing.T) {
 	}
 }
 
-// An upload past maxPendingUploadAge that shares its second with nothing is
-// not tracked; that is logged at error level, because its object can be lost.
-func TestCDC_StaleUploadIgnoredIsAnError(t *testing.T) {
+// With cdc.allowMissedUploads, an upload past maxPendingUploadAge that shares
+// its second with nothing is not tracked; that is logged at error level,
+// because its object can be lost. (Without the opt-in the source stops:
+// TestCDC_StaleUploadFailsClosed.)
+func TestCDC_StaleUploadIgnoredIsAnErrorWithTheOptIn(t *testing.T) {
 	is := is.New(t)
 	m := newAWSModel(tNow, false)
-	d := newDriver(t, m, CDCConfig{MaxPendingUploadAge: 30 * time.Minute}, startState(m))
+	d := newDriver(t, m, CDCConfig{MaxPendingUploadAge: 30 * time.Minute, AllowMissedUploads: true}, startState(m))
 	var buf bytes.Buffer
 	log := zerolog.New(&buf)
 	d.it = newCDCIterator(d.cfg, m.client(), startState(m), &log)

@@ -55,7 +55,10 @@ type CDCConfig struct {
 	MultipartHold       bool
 	MaxTrackedUploads   int
 	MaxPendingUploadAge time.Duration
-	MaxEarlyObjects     int
+	// AllowMissedUploads turns the ErrUploadPastMaxAge stop into an error log
+	// (cdc.allowMissedUploads).
+	AllowMissedUploads bool
+	MaxEarlyObjects    int
 	// MaxSettledBytesPerPoll bounds the memory of the settled candidates of
 	// one poll (keys can be up to 1 KiB, so it is a byte budget).
 	MaxSettledBytesPerPoll int64
@@ -623,7 +626,7 @@ func (w *CDCIterator) cutFor(ctx context.Context, uploads []types.MultipartUploa
 	}
 	var cut time.Time
 	cut, r, err := cutAndTrack(earliest(tu, tv, host), w.cfg.Lookback, tu, uploads, w.r,
-		trackOpts{Settled: settled, MaxTracked: w.cfg.MaxTrackedUploads, MaxAge: w.cfg.MaxPendingUploadAge, Conflict: conflict, Held: held}, w.sampled)
+		trackOpts{Settled: settled, MaxTracked: w.cfg.MaxTrackedUploads, MaxAge: w.cfg.MaxPendingUploadAge, AllowMissed: w.cfg.AllowMissedUploads, Conflict: conflict, Held: held}, w.sampled)
 	w.holds.end(now)
 	if err != nil {
 		return time.Time{}, err

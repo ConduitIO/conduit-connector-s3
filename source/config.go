@@ -39,6 +39,8 @@ const (
 	ConfigKeyMultipartHold          = "cdc.multipartHold"
 	ConfigKeyMaxTrackedUploads      = "cdc.maxTrackedUploads"
 	ConfigKeyMaxPendingUploadAge    = "cdc.maxPendingUploadAge"
+	ConfigKeyAllowMissedUploads     = "cdc.allowMissedUploads"
+	ConfigKeyAllowUnversionedBucket = "cdc.allowUnversionedBucket"
 
 	// MinExactLookback is the smallest lookbackPeriod exact resume is claimed
 	// for. Values from 1s up to it are deprecated (accepted with a warning,
@@ -98,11 +100,27 @@ type Config struct {
 	// settling until a slot frees up. At most 10000.
 	MaxTrackedUploads int `json:"cdc.maxTrackedUploads" default:"256"`
 	// Multipart uploads initiated longer ago than this are not tracked (an
-	// abandoned upload would otherwise occupy a slot forever); if one still
-	// completes, its object can be missed. Add an AbortIncompleteMultipartUpload
-	// lifecycle rule with DaysAfterInitiation at most this. Must be at least
-	// lookbackPeriod.
+	// abandoned upload would otherwise occupy a slot forever). One that
+	// cannot be tracked and reaches this age stops the source with the error
+	// code s3.source.upload_past_max_age, because its object would be missed
+	// if it completed; abort it, add an AbortIncompleteMultipartUpload
+	// lifecycle rule with DaysAfterInitiation at most this, raise this, or
+	// set cdc.allowMissedUploads. Must be at least lookbackPeriod.
 	MaxPendingUploadAge time.Duration `json:"cdc.maxPendingUploadAge" default:"24h"`
+	// UNSAFE, can lose data. A multipart upload older than
+	// cdc.maxPendingUploadAge that the source cannot track is refused by
+	// default: the source stops with the error code
+	// s3.source.upload_past_max_age, because if the upload completes its
+	// object is missed. true logs it (code s3.source.stale_upload_ignored) and
+	// goes on; the object of such an upload is then silently not delivered.
+	AllowMissedUploads bool `json:"cdc.allowMissedUploads" default:"false"`
+	// UNSAFE, loses deletes and updates. Change capture on a bucket without
+	// versioning reports a delete never and an overwrite as a create, so Open
+	// refuses such a bucket (and a bucket whose versioning cannot be read) with
+	// the error code s3.source.bucket_unversioned. Enable versioning on the
+	// bucket (needs s3:GetBucketVersioning to verify), or set this to true to
+	// accept that deletes are not captured and overwrites arrive as creates.
+	AllowUnversionedBucket bool `json:"cdc.allowUnversionedBucket" default:"false"`
 }
 
 // Validate implements sdk.Validatable: the SDK calls it automatically after
