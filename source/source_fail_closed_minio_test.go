@@ -140,3 +140,22 @@ func TestMinIO_StaleMultipartUploadFailsClosed(t *testing.T) {
 	})
 	_ = part
 }
+
+// TestMinIO_VersioningSuspendedWhileRunning: versioning suspended after Open
+// stops the source with s3.source.bucket_unversioned at the next poll, instead
+// of going on with changed delete and overwrite events.
+func TestMinIO_VersioningSuspendedWhileRunning(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	client, cfg := minioSourceEnv(t, "")
+	bucket := cfg[config.ConfigKeyAWSBucket]
+	delete(cfg, source.ConfigKeyAllowUnversionedBucket)
+	enableVersioning(ctx, t, client, bucket, types.BucketVersioningStatusEnabled)
+	s := openSource(ctx, t, cfg, nil)
+	startCDC(ctx, t, s)
+	_, err := readWithTimeout(ctx, s, 2*time.Second)
+	is.True(errors.Is(err, context.DeadlineExceeded)) // running
+	enableVersioning(ctx, t, client, bucket, types.BucketVersioningStatusSuspended)
+	_, err = readWithTimeout(ctx, s, waitBudget)
+	is.True(errors.Is(err, source.ErrBucketUnversioned))
+}

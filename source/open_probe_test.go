@@ -22,7 +22,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	s3Conn "github.com/conduitio/conduit-connector-s3"
 	"github.com/conduitio/conduit-connector-s3/config"
@@ -45,6 +47,9 @@ type probeStore struct {
 	versioning       string
 	versioningStatus int
 	versioningCode   string
+	// suspended and denied switch the answer while the source runs.
+	suspended atomic.Bool
+	denied    atomic.Bool
 }
 
 func (p *probeStore) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -59,11 +64,18 @@ func (p *probeStore) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodHead:
 		w.WriteHeader(http.StatusOK)
 	case q.Has("versioning"):
+		if p.denied.Load() {
+			fail(403, "AccessDenied")
+			return
+		}
 		if p.versioningStatus != 0 {
 			fail(p.versioningStatus, p.versioningCode)
 			return
 		}
 		status := p.versioning
+		if p.suspended.Load() {
+			status = "Suspended"
+		}
 		switch status {
 		case "":
 			status = "Enabled"
@@ -147,7 +159,7 @@ func TestOpen_Probes(t *testing.T) {
 	})
 	t.Run("opt-out skips the uploads probe and warns", func(t *testing.T) {
 		is := is.New(t)
-		logs, err := openAgainst(t, &probeStore{uploadsStatus: 403, uploadsCode: "AccessDenied"}, map[string]string{source.ConfigKeyMultipartHold: "false"})
+		logs, err := openAgainst(t, &probeStore{uploadsStatus: 403, uploadsCode: "AccessDenied"}, map[string]string{source.ConfigKeyMultipartHold: "false", source.ConfigKeyAllowMissedUploads: "true"})
 		is.NoErr(err)
 		is.True(strings.Contains(logs, "s3.source.multipart_hold_disabled"))
 	})
@@ -212,5 +224,81 @@ func TestOpen_Versioning(t *testing.T) {
 		is := is.New(t)
 		_, err := openAgainst(t, &probeStore{versioningStatus: 501, versioningCode: "NotImplemented"}, nil)
 		is.True(errors.Is(err, source.ErrVersioningUnverifiable))
+	})
+}
+
+// cdc.multipartHold=false makes every multipart upload longer than
+// lookbackPeriod silently missed, so Open refuses it unless
+// cdc.allowMissedUploads accepts the loss.
+func TestOpen_MultipartHoldOff(t *testing.T) {
+	is := is.New(t)
+	_, err := openAgainst(t, &probeStore{}, map[string]string{source.ConfigKeyMultipartHold: "false"})
+	is.True(errors.Is(err, source.ErrMultipartHoldDisabled))
+	is.True(strings.Contains(err.Error(), source.ConfigKeyAllowMissedUploads))
+	logs, err := openAgainst(t, &probeStore{}, map[string]string{source.ConfigKeyMultipartHold: "false", source.ConfigKeyAllowMissedUploads: "true"})
+	is.NoErr(err)
+	is.True(strings.Contains(logs, "s3.source.multipart_hold_disabled"))
+}
+
+// Versioning suspended (or its state unreadable) after Open stops the source
+// at the next poll, with the same codes as Open.
+func TestSource_VersioningSuspendedWhileRunning(t *testing.T) {
+	run := func(t *testing.T, store *probeStore, flip func(), extra map[string]string) error {
+		t.Helper()
+		cfg := map[string]string{source.ConfigKeyPollingPeriod: "50ms"}
+		for k, v := range extra {
+			cfg[k] = v
+		}
+		srv := httptest.NewServer(store)
+		t.Cleanup(srv.Close)
+		t.Setenv("AWS_ENDPOINT_URL", "")
+		l := zerolog.Nop()
+		ctx := l.WithContext(context.Background())
+		cfg[config.ConfigKeyAWSAccessKeyID], cfg[config.ConfigKeyAWSSecretAccessKey] = "fake", "fake"
+		cfg[config.ConfigKeyAWSRegion], cfg[config.ConfigKeyAWSBucket] = "us-east-1", "probe-bucket"
+		cfg[config.ConfigKeyAWSEndpoint], cfg[config.ConfigKeyAWSPathStyle] = srv.URL, "true"
+		cfg["sdk.schema.extract.key.enabled"], cfg["sdk.schema.extract.payload.enabled"] = "false", "false"
+		s := &source.Source{}
+		if err := sdk.Util.ParseConfig(ctx, cfg, s.Config(), s3Conn.Connector.NewSpecification().SourceParams); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Open(ctx, nil); err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		t.Cleanup(func() { _ = s.Teardown(ctx) })
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) { // the snapshot is empty; CDC polls
+			if _, err := s.Read(ctx); err != nil && !errors.Is(err, sdk.ErrBackoffRetry) {
+				t.Fatalf("stopped before the flip: %v", err)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		flip()
+		deadline = time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, err := s.Read(ctx); err != nil && !errors.Is(err, sdk.ErrBackoffRetry) {
+				return err
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		return nil
+	}
+	t.Run("suspended stops with bucket_unversioned", func(t *testing.T) {
+		is := is.New(t)
+		store := &probeStore{}
+		err := run(t, store, func() { store.suspended.Store(true) }, nil)
+		is.True(errors.Is(err, source.ErrBucketUnversioned))
+	})
+	t.Run("denied stops with versioning_unverifiable", func(t *testing.T) {
+		is := is.New(t)
+		store := &probeStore{}
+		err := run(t, store, func() { store.denied.Store(true) }, nil)
+		is.True(errors.Is(err, source.ErrVersioningUnverifiable))
+	})
+	t.Run("the opt-in keeps running", func(t *testing.T) {
+		is := is.New(t)
+		store := &probeStore{}
+		err := run(t, store, func() { store.suspended.Store(true) }, map[string]string{source.ConfigKeyAllowUnversionedBucket: "true"})
+		is.NoErr(err)
 	})
 }

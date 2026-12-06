@@ -27,6 +27,11 @@ buffer that is checked on each Read request.
   `s3.source.versioning_unverifiable`. Enable versioning on the bucket, or
   set `cdc.allowUnversionedBucket` to `true` to accept the loss (the source
   logs a warning with the code `s3.source.unversioned_bucket_allowed`).
+  Versioning is read again before every poll, so suspending it while the
+  pipeline runs stops the source with the same codes within one
+  `pollingPeriod`. A suspension that starts and ends between two polls is
+  not seen, and versions written between two polls and superseded within
+  the poll are collapsed to the latest (see the limits below).
 
 #### Position Handling
 
@@ -116,8 +121,13 @@ The connector goes through two modes.
     fixes, instead of releasing the upload and losing its object. Abort the
     upload, add an AbortIncompleteMultipartUpload lifecycle rule with
     DaysAfterInitiation at most `cdc.maxPendingUploadAge`, or raise
-    `cdc.maxPendingUploadAge`. `cdc.multipartHold: false` turns this tracking
-    off and is lossy;
+    `cdc.maxPendingUploadAge`. Many buckets hold abandoned multipart
+    uploads older than the default 24h, so expect this error on the first
+    start: list them (`aws s3api list-multipart-uploads --bucket <bucket>`)
+    and abort them, or add the lifecycle rule. `cdc.multipartHold: false`
+    turns this tracking off and loses such uploads, so `Open` refuses it
+    with the error code `s3.source.multipart_hold_disabled` unless
+    `cdc.allowMissedUploads` is `true` as well;
   * replica buckets whose replication lag exceeds `lookbackPeriod`;
   * a multipart upload that shares its initiation second with another object
     of the same key (a version already listed, or a second upload) is not
@@ -491,8 +501,10 @@ pipelines:
           # Track in-progress multipart uploads, so that an upload running
           # longer than lookbackPeriod is not missed (AWS stamps the completed
           # object with the time the upload started). Needs
-          # s3:ListBucketMultipartUploads. false skips it and is lossy for such
-          # uploads.
+          # s3:ListBucketMultipartUploads. UNSAFE when false, can lose data:
+          # such an upload is silently missed. Open refuses false with the error
+          # code s3.source.multipart_hold_disabled unless cdc.allowMissedUploads
+          # is true too.
           # Type: bool
           # Required: no
           cdc.multipartHold: "true"

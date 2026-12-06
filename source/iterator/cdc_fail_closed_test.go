@@ -131,3 +131,30 @@ func TestCDC_StaleUploadAllowedWithTheOptIn_HeldUploadReleased(t *testing.T) {
 	out := buf.String()
 	is.True(strings.Contains(out, `"level":"error"`) && strings.Contains(out, "s3.source.stale_upload_ignored"))
 }
+
+// The versioning check runs before every poll; its error stops the iterator
+// before anything is listed or emitted.
+func TestCDC_VersioningRecheckStopsThePoll(t *testing.T) {
+	is := is.New(t)
+	m := newAWSModel(tNow, false)
+	calls := 0
+	boom := errors.New("s3.source.bucket_unversioned")
+	cfg := CDCConfig{CheckVersioning: func(context.Context) error {
+		calls++
+		if calls > 2 {
+			return boom
+		}
+		return nil
+	}}
+	d := newDriver(t, m, cfg, startState(m))
+	m.put("a", 0)
+	m.advance(time.Minute)
+	d.poll()
+	d.poll()
+	m.put("b", 0)
+	before := m.versionCalls[""]
+	got, err := stepOnce(d)
+	is.True(errors.Is(err, boom))
+	is.Equal(len(got), 0)
+	is.Equal(m.versionCalls[""], before) // no listing was made
+}

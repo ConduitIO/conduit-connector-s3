@@ -85,6 +85,15 @@ func (s *Source) Config() sdk.SourceConfig {
 // Open prepare the plugin to start sending records from the given position
 func (s *Source) Open(ctx context.Context, rp opencdc.Position) error {
 	s.config.LogEndpointWarnings(ctx)
+	// Invariant 3: without the uploads listing a multipart upload longer than
+	// lookbackPeriod is silently missed, which is what cdc.allowMissedUploads
+	// accepts. Not accepting it, the source does not start.
+	// guard: multipart-hold-off-refused tests=TestOpen_MultipartHoldOff
+	if !s.config.MultipartHold && !s.config.AllowMissedUploads {
+		return fmt.Errorf("%w: %s is false, which stops the source from tracking in-progress multipart uploads, so an upload that runs longer than %s is silently missed; "+
+			"set %s back to true (the default; needs s3:ListBucketMultipartUploads), or set %s=true as well to accept the loss",
+			ErrMultipartHoldDisabled, ConfigKeyMultipartHold, ConfigKeyLookbackPeriod, ConfigKeyMultipartHold, ConfigKeyAllowMissedUploads)
+	}
 	s.logLookbackWarnings(ctx)
 	if err := checkBucketName(s.config.AWSBucket); err != nil {
 		return err
@@ -117,6 +126,7 @@ func (s *Source) Open(ctx context.Context, rp opencdc.Position) error {
 		MaxTrackedUploads:      s.config.MaxTrackedUploads,
 		MaxPendingUploadAge:    s.config.MaxPendingUploadAge,
 		AllowMissedUploads:     s.config.AllowMissedUploads,
+		CheckVersioning:        s.versioningRecheck(),
 		MaxEarlyObjects:        s.config.MaxEarlyObjects,
 		MaxSettledBytesPerPoll: int64(s.config.MaxSettledBytesPerPoll),
 	}, s.client, rp)
@@ -164,6 +174,10 @@ func (s *Source) Ack(ctx context.Context, position opencdc.Position) error {
 // ErrStoreUnsupported is the stable error code of a store whose listing does
 // not support listing-based change capture.
 var ErrStoreUnsupported = errors.New("s3.source.store_unsupported")
+
+// ErrMultipartHoldDisabled is the stable error code of a source configured
+// with cdc.multipartHold=false and without cdc.allowMissedUploads.
+var ErrMultipartHoldDisabled = errors.New("s3.source.multipart_hold_disabled")
 
 // ErrBucketUnversioned is the stable error code of a source opened on a bucket
 // whose versioning is not enabled (never enabled, or suspended). Change capture
@@ -229,8 +243,8 @@ func (s *Source) probeListings(ctx context.Context) error {
 	})
 	if err != nil {
 		if apiCode(err) == codeAccessDenied {
-			return fmt.Errorf("%w: listing in-progress multipart uploads under %q was denied; grant s3:ListBucketMultipartUploads, or set %s to false (lossy for multipart uploads longer than %s): %w",
-				iterator.ErrMultipartListingDenied, s.config.Prefix, ConfigKeyMultipartHold, ConfigKeyLookbackPeriod, err)
+			return fmt.Errorf("%w: listing in-progress multipart uploads under %q was denied; grant s3:ListBucketMultipartUploads, or set %s to false together with %s=true (lossy for multipart uploads longer than %s): %w",
+				iterator.ErrMultipartListingDenied, s.config.Prefix, ConfigKeyMultipartHold, ConfigKeyAllowMissedUploads, ConfigKeyLookbackPeriod, err)
 		}
 		return fmt.Errorf("could not list multipart uploads: %w", err)
 	}
@@ -289,4 +303,25 @@ func (s *Source) checkVersioning(ctx context.Context) error {
 	}
 	return fmt.Errorf("%w: versioning of bucket %q is %s, so change capture would never report a delete and would report an overwrite as a create; enable versioning on the bucket, or set %s=true to accept that",
 		ErrBucketUnversioned, s.config.AWSBucket, state, ConfigKeyAllowUnversionedBucket)
+}
+
+// versioningRecheck is the check change capture runs before every poll:
+// versioning can be suspended while the pipeline runs, and from then on an
+// overwrite replaces the null version and a delete marker replaces it too, so
+// events change silently. nil when cdc.allowUnversionedBucket accepts that
+// (the check ran once at Open to warn).
+//
+// Window: the check precedes the poll's listings, so a suspension is seen at
+// the next poll at the latest, within pollingPeriod. What can still happen
+// inside one interval is the existing same-poll limitation: versions written
+// between two polls and superseded within it are collapsed to the latest, and
+// a suspension that begins after the check and ends before the next one is not
+// seen at all. A null-version overwrite made in that gap replaces an earlier
+// null version unseen; the listing shows the final state only.
+// guard: versioning-recheck tests=TestSource_VersioningSuspendedWhileRunning|TestCDC_VersioningRecheck
+func (s *Source) versioningRecheck() func(ctx context.Context) error {
+	if s.config.AllowUnversionedBucket {
+		return nil
+	}
+	return s.checkVersioning
 }

@@ -93,7 +93,9 @@ type Config struct {
 	// Track in-progress multipart uploads, so that an upload running longer
 	// than lookbackPeriod is not missed (AWS stamps the completed object with
 	// the time the upload started). Needs s3:ListBucketMultipartUploads.
-	// false skips it and is lossy for such uploads.
+	// UNSAFE when false, can lose data: such an upload is silently missed. Open
+	// refuses false with the error code s3.source.multipart_hold_disabled
+	// unless cdc.allowMissedUploads is true too.
 	MultipartHold bool `json:"cdc.multipartHold" default:"true"`
 	// The largest number of long-running multipart uploads tracked in a
 	// position. When more run at once, the oldest untracked one delays
