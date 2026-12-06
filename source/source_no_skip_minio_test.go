@@ -66,6 +66,10 @@ func minioSourceEnv(t *testing.T, endpointOverride string) (*s3.Client, map[stri
 		config.ConfigKeyAWSEndpoint:        endpoint,
 		config.ConfigKeyAWSPathStyle:       "true",
 		source.ConfigKeyPollingPeriod:      "100ms",
+		// The bucket is unversioned unless a test enables versioning; most
+		// of these tests are about delivery, not about deletes.
+		// TestMinIO_Versioning* cover the refusal.
+		source.ConfigKeyAllowUnversionedBucket: "true",
 	}
 	// The test's own client talks to MinIO directly: a proxy that lies about
 	// time would make the SDK's clock-skew correction sign this client's

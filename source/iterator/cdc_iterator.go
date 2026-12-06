@@ -55,7 +55,13 @@ type CDCConfig struct {
 	MultipartHold       bool
 	MaxTrackedUploads   int
 	MaxPendingUploadAge time.Duration
-	MaxEarlyObjects     int
+	// AllowMissedUploads turns the ErrUploadPastMaxAge stop into an error log
+	// (cdc.allowMissedUploads).
+	AllowMissedUploads bool
+	// CheckVersioning, if set, runs before every poll, ahead of the listings.
+	// An error stops the iterator before anything is emitted for the poll.
+	CheckVersioning func(ctx context.Context) error
+	MaxEarlyObjects int
 	// MaxSettledBytesPerPoll bounds the memory of the settled candidates of
 	// one poll (keys can be up to 1 KiB, so it is a byte budget).
 	MaxSettledBytesPerPoll int64
@@ -321,6 +327,11 @@ type pollPlan struct {
 // record, so every record's position is exact for itself. A failure returns
 // before anything is emitted for the failed listing.
 func (w *CDCIterator) step(ctx context.Context, emit func(opencdc.Record) error) error {
+	// Invariant 6: versioning suspended mid-run changes delete and overwrite
+	// events, so a poll never starts on a bucket that no longer qualifies.
+	if err := w.checkVersioning(ctx); err != nil {
+		return err
+	}
 	start := w.cfg.Now()
 	host := start
 	tu := host
@@ -385,13 +396,24 @@ func (w *CDCIterator) step(ctx context.Context, emit func(opencdc.Record) error)
 			return err
 		}
 	}
-	if plan.waiting > 0 && w.cfg.Now().Sub(w.fullWarned) > time.Minute {
+	w.warnEarlyWindowFull(plan.waiting)
+	return nil
+}
+
+func (w *CDCIterator) checkVersioning(ctx context.Context) error {
+	if w.cfg.CheckVersioning == nil {
+		return nil
+	}
+	return w.cfg.CheckVersioning(ctx)
+}
+
+func (w *CDCIterator) warnEarlyWindowFull(waiting int) {
+	if waiting > 0 && w.cfg.Now().Sub(w.fullWarned) > time.Minute {
 		w.fullWarned = w.cfg.Now()
-		w.log.Warn().Str("code", "s3.source.early_window_full").Int("waiting", plan.waiting).
+		w.log.Warn().Str("code", "s3.source.early_window_full").Int("waiting", waiting).
 			Int("max_early_objects", w.cfg.MaxEarlyObjects).Dur("lookback", w.cfg.Lookback).
 			Msg("more new objects than cdc.maxEarlyObjects: the rest are delivered once they settle, up to lookbackPeriod later")
 	}
-	return nil
 }
 
 // deliver fetches c, moves the state with apply, encodes the position and
@@ -623,7 +645,7 @@ func (w *CDCIterator) cutFor(ctx context.Context, uploads []types.MultipartUploa
 	}
 	var cut time.Time
 	cut, r, err := cutAndTrack(earliest(tu, tv, host), w.cfg.Lookback, tu, uploads, w.r,
-		trackOpts{Settled: settled, MaxTracked: w.cfg.MaxTrackedUploads, MaxAge: w.cfg.MaxPendingUploadAge, Conflict: conflict, Held: held}, w.sampled)
+		trackOpts{Settled: settled, MaxTracked: w.cfg.MaxTrackedUploads, MaxAge: w.cfg.MaxPendingUploadAge, AllowMissed: w.cfg.AllowMissedUploads, Conflict: conflict, Held: held}, w.sampled)
 	w.holds.end(now)
 	if err != nil {
 		return time.Time{}, err

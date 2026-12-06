@@ -19,8 +19,24 @@ every `pollingPeriod` and detecting any change that happened after a certain
 timestamp. These changes (update, delete, create) are then inserted into a
 buffer that is checked on each Read request.
 
-* To capture "delete" and "update", the S3 bucket versioning must be enabled.
-* To capture "create" actions, the bucket versioning doesn't matter.
+* Bucket versioning must be enabled. Without it a delete is never reported
+  and an overwrite is reported as a create, so `Open` refuses an unversioned
+  (or versioning-suspended) bucket with the error code
+  `s3.source.bucket_unversioned`. It reads the state with
+  `s3:GetBucketVersioning`; if that is denied, `Open` fails with
+  `s3.source.versioning_unverifiable`. Enable versioning on the bucket, or
+  set `cdc.allowUnversionedBucket` to `true` to accept the loss (the source
+  logs a warning with the code `s3.source.unversioned_bucket_allowed`).
+  Versioning is read again at the start of every poll, so a suspension that
+  is still in effect at the next check stops the source with the same codes.
+  Polling cannot close every gap, because `GetBucketVersioning` has no
+  history. A suspension that starts and ends between two checks goes
+  unseen. The gap is the duration of a poll plus `pollingPeriod`, plus any
+  time the source is down, paused or in restart backoff; a suspend and
+  restore entirely inside the snapshot is also unseen (a suspension that
+  lasts through the snapshot is caught at the first CDC poll). The harm in
+  every gap is the same: a null version is replaced unseen, and an overwrite
+  can be labelled a create instead of an update.
 
 #### Position Handling
 
@@ -100,9 +116,23 @@ The connector goes through two modes.
   written, is clamped to this machine's clock with a warning.
 
   Known limits (listing cannot see these, or sees them too late):
-  * an upload that takes longer than `lookbackPeriod` to complete is missed
-    when newer objects were seen in the meantime (multipart uploads carry
-    their initiation time);
+  * an upload that takes longer than `lookbackPeriod` to complete would be
+    missed when newer objects were seen in the meantime (a multipart upload
+    carries its initiation time), so every in-progress multipart upload the
+    source sees is tracked in the position (or, when it cannot be tracked,
+    holds the settled cut) until it completes or reaches
+    `cdc.maxPendingUploadAge`. At that age the source stops with the error
+    code `s3.source.upload_past_max_age`, naming the config path and the
+    fixes, instead of releasing the upload and losing its object. Abort the
+    upload, add an AbortIncompleteMultipartUpload lifecycle rule with
+    DaysAfterInitiation at most `cdc.maxPendingUploadAge`, or raise
+    `cdc.maxPendingUploadAge`. Many buckets hold abandoned multipart
+    uploads older than the default 24h, so expect this error on the first
+    start: list them (`aws s3api list-multipart-uploads --bucket <bucket>`)
+    and abort them, or add the lifecycle rule. `cdc.multipartHold: false`
+    turns this tracking off and loses such uploads, so `Open` refuses it
+    with the error code `s3.source.multipart_hold_disabled` unless
+    `cdc.allowMissedUploads` is `true` as well;
   * replica buckets whose replication lag exceeds `lookbackPeriod`;
   * a multipart upload that shares its initiation second with another object
     of the same key (a version already listed, or a second upload) is not
@@ -114,15 +144,21 @@ The connector goes through two modes.
     released and the upload is tracked. Nothing is lost, only latency
     grows;
   * a multipart upload that is older than `cdc.maxPendingUploadAge` when
-    the source first sees it, and shares its second with nothing, is not
-    tracked (log code `s3.source.stale_upload_ignored`, error level): if it
-    completes later its object can be missed. Abort such uploads, or add an
-    AbortIncompleteMultipartUpload lifecycle rule with DaysAfterInitiation
-    at most `cdc.maxPendingUploadAge`;
+    the source first sees it, or reaches that age while it cannot be
+    tracked, and shares its second with nothing: the source stops with the
+    error code `s3.source.upload_past_max_age` (see the first item for the
+    fixes), because if it completed later its object would be missed. Setting
+    `cdc.allowMissedUploads` to `true` restores skip-and-continue: the source
+    logs the upload at error level with the code
+    `s3.source.stale_upload_ignored` and goes on, and its object can be
+    missed silently. Do not set it unless you accept that;
   * an identical re-put of an object within the same second is not seen as a
     change;
   * in an unversioned bucket an overwrite is reported as a create (there is
-    no older version to compare with) and a delete is not reported;
+    no older version to compare with) and a delete is not reported, so the
+    source refuses such a bucket at `Open` (error code
+    `s3.source.bucket_unversioned`) unless `cdc.allowUnversionedBucket` is
+    `true`; see the CDC section above;
   * in a versioned bucket intermediate versions that appear and are
     superseded within one poll are not emitted, only the latest; removing a
     delete marker (undelete) and permanently deleting the latest version are
@@ -414,6 +450,26 @@ pipelines:
           # Type: string
           # Required: no
           aws.secretAccessKey: ""
+          # UNSAFE, can lose data. A multipart upload older than
+          # cdc.maxPendingUploadAge that the source cannot track is refused by
+          # default: the source stops with the error code
+          # s3.source.upload_past_max_age, because if the upload completes its
+          # object is missed. true logs it (code s3.source.stale_upload_ignored)
+          # and goes on; the object of such an upload is then silently not
+          # delivered.
+          # Type: bool
+          # Required: no
+          cdc.allowMissedUploads: "false"
+          # UNSAFE, loses deletes and updates. Change capture on a bucket
+          # without versioning reports a delete never and an overwrite as a
+          # create, so Open refuses such a bucket (and a bucket whose versioning
+          # cannot be read) with the error code s3.source.bucket_unversioned.
+          # Enable versioning on the bucket (needs s3:GetBucketVersioning to
+          # verify), or set this to true to accept that deletes are not captured
+          # and overwrites arrive as creates.
+          # Type: bool
+          # Required: no
+          cdc.allowUnversionedBucket: "false"
           # The largest number of new objects delivered before they settle (the
           # early set kept in every position, about 20 bytes per object). A
           # bucket written faster than cdc.maxEarlyObjects / lookbackPeriod gets
@@ -426,10 +482,13 @@ pipelines:
           # Required: no
           cdc.maxEarlyObjects: "16384"
           # Multipart uploads initiated longer ago than this are not tracked (an
-          # abandoned upload would otherwise occupy a slot forever); if one
-          # still completes, its object can be missed. Add an
+          # abandoned upload would otherwise occupy a slot forever). One that
+          # cannot be tracked and reaches this age stops the source with the
+          # error code s3.source.upload_past_max_age, because its object would
+          # be missed if it completed; abort it, add an
           # AbortIncompleteMultipartUpload lifecycle rule with
-          # DaysAfterInitiation at most this. Must be at least lookbackPeriod.
+          # DaysAfterInitiation at most this, raise this, or set
+          # cdc.allowMissedUploads. Must be at least lookbackPeriod.
           # Type: duration
           # Required: no
           cdc.maxPendingUploadAge: "24h"
@@ -447,8 +506,10 @@ pipelines:
           # Track in-progress multipart uploads, so that an upload running
           # longer than lookbackPeriod is not missed (AWS stamps the completed
           # object with the time the upload started). Needs
-          # s3:ListBucketMultipartUploads. false skips it and is lossy for such
-          # uploads.
+          # s3:ListBucketMultipartUploads. UNSAFE when false, can lose data:
+          # such an upload is silently missed. Open refuses false with the error
+          # code s3.source.multipart_hold_disabled unless cdc.allowMissedUploads
+          # is true too.
           # Type: bool
           # Required: no
           cdc.multipartHold: "true"

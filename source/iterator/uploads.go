@@ -16,6 +16,7 @@ package iterator
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -29,12 +30,23 @@ import (
 	"github.com/rs/zerolog"
 )
 
+// ErrUploadPastMaxAge is the stable error code of a source that found a
+// multipart upload it can neither track nor hold the cut for, because it is
+// older than cdc.maxPendingUploadAge: if the upload completes, AWS stamps its
+// object with the initiation time, below the settled cut, and the object would
+// be missed. The source stops instead, unless cdc.allowMissedUploads is set.
+var ErrUploadPastMaxAge = errors.New("s3.source.upload_past_max_age")
+
 // trackOpts are the bounds and callbacks of cutAndTrack.
 type trackOpts struct {
 	// Settled is the second of S (zero for a new snapshot).
 	Settled    time.Time
 	MaxTracked int
 	MaxAge     time.Duration
+	// AllowMissed restores the pre-fail-closed behaviour for an upload older
+	// than MaxAge that cannot be tracked: log it at error level and go on,
+	// accepting that its object can be missed (cdc.allowMissedUploads).
+	AllowMissed bool
 	// Conflict reports whether the store lists a version of the upload's key
 	// stamped in the upload's second. stale says the upload is older than
 	// MaxAge. Nil means no probe.
@@ -50,9 +62,10 @@ type trackOpts struct {
 //   - uploads initiated at or after T - lookback do not matter yet: a version
 //     they produce is stamped above the cut;
 //   - an older upload initiated more than maxAge before tu (the store clock)
-//     is released from the hold, with an error-level log unless it is tracked
-//     (see below): the README's lifecycle rule aborts such uploads before they
-//     can complete;
+//     is released from the hold. It is tracked when it shares its second with
+//     another object of its key (see below). Otherwise releasing it would lose
+//     its object, so cutAndTrack fails with ErrUploadPastMaxAge, unless
+//     o.AllowMissed is set, which logs an error and goes on;
 //   - other old uploads are tracked (kept in existing, or added) while
 //     len(tracked) < maxTracked, unless tracking would be ambiguous (below);
 //   - the oldest old upload that could not be tracked holds the cut below its
@@ -101,7 +114,7 @@ func cutAndTrack(t time.Time, lookback time.Duration, tu time.Time, uploads []ty
 			continue
 		}
 		if tu.Sub(*u.Initiated) > o.MaxAge {
-			trackIt, err := releaseStale(u, perSlotAll[slotOf(e)] > 1, len(tracked) < o.MaxTracked, o, log)
+			trackIt, err := releaseStale(u, tu, perSlotAll[slotOf(e)] > 1, len(tracked) < o.MaxTracked, o, log)
 			if err != nil {
 				return time.Time{}, nil, err
 			}
@@ -234,8 +247,10 @@ func oldUploads(uploads []types.MultipartUpload, cut time.Time) []types.Multipar
 // cut. It is tracked anyway (true) when it shares its initiation second with
 // another object of its key: dropped, its object (stamped below S on AWS) would
 // be lost, and the entry is exact because its baseline is probed while the
-// upload is listed. Otherwise it is ignored, and that is an error-level log.
-func releaseStale(u types.MultipartUpload, groupConflict, room bool, o trackOpts, log *zerolog.Logger) (bool, error) {
+// upload is listed. Otherwise dropping it can lose its object, so it is an
+// ErrUploadPastMaxAge failure, unless o.AllowMissed accepts the loss, which
+// logs it at error level.
+func releaseStale(u types.MultipartUpload, tu time.Time, groupConflict, room bool, o trackOpts, log *zerolog.Logger) (bool, error) {
 	if stampSecond(*u.Initiated).After(o.Settled) && room {
 		ambiguous := groupConflict
 		if !ambiguous && o.Conflict != nil {
@@ -251,6 +266,14 @@ func releaseStale(u types.MultipartUpload, groupConflict, room bool, o trackOpts
 				Msg("a multipart upload older than cdc.maxPendingUploadAge shares its initiation second with another object of its key: it no longer holds the settled cut and is tracked instead")
 			return true, nil
 		}
+	}
+	// Invariant 3: an upload that can neither be tracked nor hold the cut can
+	// lose its object, so this is a stop, not a log line.
+	// guard: stale-upload-fails-closed tests=TestCDC_StaleUpload
+	if !o.AllowMissed {
+		return false, fmt.Errorf("%w: the multipart upload %s (key hash %s) was initiated %v ago, which is more than cdc.maxPendingUploadAge (%v), and cannot be tracked, so its object would be missed if it completes; "+
+			"abort the upload (or add an AbortIncompleteMultipartUpload lifecycle rule with DaysAfterInitiation at most cdc.maxPendingUploadAge), raise cdc.maxPendingUploadAge, or set cdc.allowMissedUploads=true to accept the loss",
+			ErrUploadPastMaxAge, aws.ToString(u.UploadId), logsafe.KeyHash([]byte(aws.ToString(u.Key))), tu.Sub(*u.Initiated).Truncate(time.Second), o.MaxAge)
 	}
 	log.Error().Str("code", "s3.source.stale_upload_ignored").
 		Str("key_hash", logsafe.KeyHash([]byte(aws.ToString(u.Key)))).Str("upload_id", aws.ToString(u.UploadId)).
