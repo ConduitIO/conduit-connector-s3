@@ -311,13 +311,11 @@ func (s *Source) checkVersioning(ctx context.Context) error {
 // events change silently. nil when cdc.allowUnversionedBucket accepts that
 // (the check ran once at Open to warn).
 //
-// Window: the check precedes the poll's listings, so a suspension is seen at
-// the next poll at the latest, within pollingPeriod. What can still happen
-// inside one interval is the existing same-poll limitation: versions written
-// between two polls and superseded within it are collapsed to the latest, and
-// a suspension that begins after the check and ends before the next one is not
-// seen at all. A null-version overwrite made in that gap replaces an earlier
-// null version unseen; the listing shows the final state only.
+// Window: GetBucketVersioning has no history, so a suspension that starts and
+// ends between two checks is unseen. The gap is the duration of a poll plus
+// pollingPeriod, plus any time the source is down, paused or in restart
+// backoff; a suspend and restore inside the snapshot is also unseen. The harm
+// is a null version replaced unseen and an overwrite labelled a create.
 // guard: versioning-recheck tests=TestSource_VersioningSuspendedWhileRunning|TestCDC_VersioningRecheck
 func (s *Source) versioningRecheck() func(ctx context.Context) error {
 	if s.config.AllowUnversionedBucket {

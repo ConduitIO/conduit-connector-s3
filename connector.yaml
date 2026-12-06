@@ -29,11 +29,16 @@ specification:
       `s3.source.versioning_unverifiable`. Enable versioning on the bucket, or
       set `cdc.allowUnversionedBucket` to `true` to accept the loss (the source
       logs a warning with the code `s3.source.unversioned_bucket_allowed`).
-      Versioning is read again before every poll, so suspending it while the
-      pipeline runs stops the source with the same codes within one
-      `pollingPeriod`. A suspension that starts and ends between two polls is
-      not seen, and versions written between two polls and superseded within
-      the poll are collapsed to the latest (see the limits below).
+      Versioning is read again at the start of every poll, so a suspension that
+      is still in effect at the next check stops the source with the same codes.
+      Polling cannot close every gap, because `GetBucketVersioning` has no
+      history. A suspension that starts and ends between two checks goes
+      unseen. The gap is the duration of a poll plus `pollingPeriod`, plus any
+      time the source is down, paused or in restart backoff; a suspend and
+      restore entirely inside the snapshot is also unseen (a suspension that
+      lasts through the snapshot is caught at the first CDC poll). The harm in
+      every gap is the same: a null version is replaced unseen, and an overwrite
+      can be labelled a create instead of an update.
 
     #### Position Handling
 
