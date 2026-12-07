@@ -31,6 +31,7 @@ import (
 	awsConfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/conduitio/conduit-commons/config"
 	"github.com/conduitio/conduit-commons/opencdc"
 	sdk "github.com/conduitio/conduit-connector-sdk"
@@ -117,6 +118,16 @@ func (d *acceptanceDriver) BeforeTest(t *testing.T) {
 	d.bucket = fmt.Sprintf("acc-v2-%d-%d", time.Now().UnixNano()%1_000_000_000, acceptanceBucketSeq.Add(1))
 	if _, err := d.client.CreateBucket(context.Background(), &s3.CreateBucketInput{Bucket: aws.String(d.bucket)}); err != nil {
 		t.Fatalf("create bucket %s: %v", d.bucket, err)
+	}
+	// The source fails closed on an unversioned bucket (s3.source.bucket_unversioned):
+	// change capture could not see deletes or tell an overwrite from a create.
+	// Versioning is the supported bucket setup, not a waiver of the guard, and
+	// cdc.allowUnversionedBucket stays unset.
+	if _, err := d.client.PutBucketVersioning(context.Background(), &s3.PutBucketVersioningInput{
+		Bucket:                  aws.String(d.bucket),
+		VersioningConfiguration: &types.VersioningConfiguration{Status: types.BucketVersioningStatusEnabled},
+	}); err != nil {
+		t.Fatalf("enable versioning on %s: %v", d.bucket, err)
 	}
 }
 

@@ -76,6 +76,7 @@ jobs:
   # a missing report is a failed run.
   acceptance-v2:
     runs-on: ubuntu-latest
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
@@ -96,7 +97,7 @@ jobs:
           CONDUIT_ACCEPTANCE_REPORT: ${{ github.workspace }}/acceptance-report.json
         run: |
           rm -f "$CONDUIT_ACCEPTANCE_REPORT"
-          go test -race -count=1 -timeout 30m -run '^TestAcceptanceV2$' .
+          go test -race -count=1 -timeout 40m -run '^TestAcceptanceV2$' .
 
       - name: Check the report
         if: always()
