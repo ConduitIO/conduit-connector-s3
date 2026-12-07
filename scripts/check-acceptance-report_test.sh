@@ -24,11 +24,18 @@ echo '{"finished":true,"complete":true,"passed":true,"unexplained_skips":0,"expe
 echo "${clean/'"CORE-09"]'/'"CORE-09","DST-01"]'}" > "$d/missing-expected.json"
 # no expected ids at all.
 echo '{"finished":true,"complete":true,"passed":true,"unexplained_skips":0,"cases":[{"id":"SRC-03","outcome":"passed"}]}' > "$d/no-expected.json"
+# a duplicate SRC-03 entry that failed.
+echo "${clean/'{"id":"SRC-04"'/'{"id":"SRC-03","outcome":"failed"},{"id":"SRC-04"'}" > "$d/dup-failed.json"
+# an unlisted SRC-99 that failed, and one skipped in_case.
+echo "${clean/'{"id":"SRC-04"'/'{"id":"SRC-99","outcome":"failed"},{"id":"SRC-04"'}" > "$d/extra-failed.json"
+echo "${clean/'{"id":"SRC-04"'/'{"id":"SRC-99","outcome":"skipped","skip_kind":"in_case"},{"id":"SRC-04"'}" > "$d/extra-skip.json"
+# an unlisted SRC-99 that passed: still not the expected set.
+echo "${clean/'{"id":"SRC-04"'/'{"id":"SRC-99","outcome":"passed"},{"id":"SRC-04"'}" > "$d/extra-passed.json"
 expect() { # expect <0|1> <file>
   "$check" "$2" >/dev/null 2>&1; rc=$?
   if [ "$rc" -ne "$1" ]; then echo "FAIL: $(basename "$2") exit $rc, want $1"; fail=1; else echo "ok: $(basename "$2")"; fi
 }
 expect 0 "$d/clean.json"
-for f in unfinished incomplete notpassed skip-in-case skip-driver skip-hidden case-failed no-cases missing-expected no-expected; do expect 1 "$d/$f.json"; done
+for f in unfinished incomplete notpassed skip-in-case skip-driver skip-hidden case-failed no-cases missing-expected no-expected dup-failed extra-failed extra-skip extra-passed; do expect 1 "$d/$f.json"; done
 expect 1 "$d/missing.json"
 exit $fail
