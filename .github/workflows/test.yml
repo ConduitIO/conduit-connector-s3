@@ -85,6 +85,9 @@ jobs:
         with:
           go-version-file: 'go.mod'
 
+      - name: Test the report gate
+        run: scripts/check-acceptance-report_test.sh
+
       - name: Start MinIO
         run: docker compose -f test/docker-compose.yml up -d --wait
 
@@ -102,9 +105,7 @@ jobs:
       - name: Check the report
         if: always()
         run: |
-          test -f acceptance-report.json || { echo "no acceptance report written"; exit 1; }
-          jq -e '.finished == true and .complete == true' acceptance-report.json >/dev/null || { echo "report is not finished and complete"; exit 1; }
-          jq -r '.cases[] | "\(.id)\t\(.outcome)\t\(.skip_kind // "")\t\(.reason // "")"' acceptance-report.json | sort
+          scripts/check-acceptance-report.sh acceptance-report.json
 
       - name: Upload the report
         if: always()

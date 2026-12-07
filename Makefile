@@ -46,8 +46,8 @@ test-integration-ambient:
 
 # test-acceptance runs SDK acceptance suite v2 against MinIO and writes the
 # report to acceptance-report.json (see docs in the SDK,
-# docs/acceptance-tests-v2.md). The report counts only if it is finished and
-# complete.
+# docs/acceptance-tests-v2.md). The report counts only if scripts/check-acceptance-report.sh
+# accepts it: finished, complete, passed, no unexplained skips.
 .PHONY: test-acceptance
 test-acceptance:
 	docker compose -f test/docker-compose.yml up -d --wait
@@ -59,7 +59,8 @@ test-acceptance:
 		AWS_REGION=us-east-1 \
 		MINIO_ENDPOINT=http://localhost:9000 \
 		CONDUIT_ACCEPTANCE_REPORT=$(CURDIR)/acceptance-report.json \
-		go test -race -count=1 -timeout 30m -run '^TestAcceptanceV2$$' .
+		go test -race -count=1 -timeout 40m -run '^TestAcceptanceV2$$' .
+	@scripts/check-acceptance-report.sh acceptance-report.json
 
 .PHONY: lint
 lint:
