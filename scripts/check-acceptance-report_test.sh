@@ -7,7 +7,7 @@ check="$here/check-acceptance-report.sh"
 d="$(mktemp -d)"; trap 'rm -rf "$d"' EXIT
 fail=0
 # clean: SRC-03 passed, SRC-04 skipped as unclaimed.
-clean='{"finished":true,"complete":true,"passed":true,"unexplained_skips":0,"cases":[{"id":"SRC-03","outcome":"passed"},{"id":"SRC-04","outcome":"skipped","skip_kind":"unclaimed"},{"id":"CORE-09","outcome":"skipped","skip_kind":"replaced"}]}'
+clean='{"finished":true,"complete":true,"passed":true,"unexplained_skips":0,"expected_case_ids":["SRC-03","SRC-04","CORE-09"],"cases":[{"id":"SRC-03","outcome":"passed"},{"id":"SRC-04","outcome":"skipped","skip_kind":"unclaimed"},{"id":"CORE-09","outcome":"skipped","skip_kind":"replaced"}]}'
 echo "$clean" > "$d/clean.json"
 echo "${clean/'"finished":true'/'"finished":false'}" > "$d/unfinished.json"
 echo "${clean/'"complete":true'/'"complete":false'}" > "$d/incomplete.json"
@@ -16,11 +16,19 @@ echo '{"finished":true,"complete":true,"passed":false,"unexplained_skips":1,"cas
 echo '{"finished":true,"complete":true,"passed":false,"unexplained_skips":1,"cases":[{"id":"SRC-03","outcome":"skipped","skip_kind":"driver"}]}' > "$d/skip-driver.json"
 # A report whose summary fields lie but whose case list shows a required skip.
 echo '{"finished":true,"complete":true,"passed":true,"unexplained_skips":0,"cases":[{"id":"SRC-03","outcome":"skipped","skip_kind":"driver"}]}' > "$d/skip-hidden.json"
+# summary says passed, but one case failed.
+echo "${clean/'{"id":"SRC-03","outcome":"passed"}'/'{"id":"SRC-03","outcome":"failed"}'}" > "$d/case-failed.json"
+# summary says passed, case list empty.
+echo '{"finished":true,"complete":true,"passed":true,"unexplained_skips":0,"expected_case_ids":["SRC-03"],"cases":[]}' > "$d/no-cases.json"
+# summary says passed, an expected case has no result.
+echo "${clean/'"CORE-09"]'/'"CORE-09","DST-01"]'}" > "$d/missing-expected.json"
+# no expected ids at all.
+echo '{"finished":true,"complete":true,"passed":true,"unexplained_skips":0,"cases":[{"id":"SRC-03","outcome":"passed"}]}' > "$d/no-expected.json"
 expect() { # expect <0|1> <file>
   "$check" "$2" >/dev/null 2>&1; rc=$?
   if [ "$rc" -ne "$1" ]; then echo "FAIL: $(basename "$2") exit $rc, want $1"; fail=1; else echo "ok: $(basename "$2")"; fi
 }
 expect 0 "$d/clean.json"
-for f in unfinished incomplete notpassed skip-in-case skip-driver skip-hidden; do expect 1 "$d/$f.json"; done
+for f in unfinished incomplete notpassed skip-in-case skip-driver skip-hidden case-failed no-cases missing-expected no-expected; do expect 1 "$d/$f.json"; done
 expect 1 "$d/missing.json"
 exit $fail
