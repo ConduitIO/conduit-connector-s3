@@ -114,6 +114,10 @@ func (d *Destination) Open(ctx context.Context) error {
 		return err
 	}
 
+	if err := d.probeConditionalWrites(ctx, w); err != nil {
+		return err
+	}
+
 	d.Writer = w
 	if d.config.ServerSideEncryption == SSENone {
 		d.checkBucketEncryption(ctx, w)
@@ -126,6 +130,20 @@ func (d *Destination) Open(ctx context.Context) error {
 		d.now = time.Now
 	}
 	return nil
+}
+
+// probeConditionalWrites refuses to open on a store that does not enforce
+// If-None-Match: * (see writer.S3.ProbeConditionalWrites). The result is
+// per Open and not cached anywhere else. A probe object that could not be
+// deleted is logged with its key; it is harmless but lives under the prefix.
+func (d *Destination) probeConditionalWrites(ctx context.Context, w *writer.S3) error {
+	key, cleanupErr, err := w.ProbeConditionalWrites(ctx, d.config.AWSEndpoint)
+	if cleanupErr != nil {
+		sdk.Logger(ctx).Warn().Err(cleanupErr).Str("code", "s3.destination.probe_not_deleted").
+			Str("bucket", d.config.AWSBucket).Str("key", key).
+			Msg("could not delete the conditional-write probe object; it is a few bytes and can be deleted by hand, and a lifecycle rule on the .conduit-probe/ prefix removes it")
+	}
+	return err
 }
 
 // checkBucketEncryption warns when no encryption is configured and the bucket

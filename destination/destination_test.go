@@ -74,7 +74,10 @@ func TestLocalParquet(t *testing.T) {
 		config.ConfigKeyAWSSecretAccessKey: "secret",
 		config.ConfigKeyAWSRegion:          "us-west-2",
 		config.ConfigKeyAWSBucket:          "foobucket",
-		destination.ConfigKeyFormat:        "parquet",
+		// The Writer is replaced by a local one below; there is no store to
+		// probe.
+		destination.ConfigKeyConditionalWrites: "false",
+		destination.ConfigKeyFormat:            "parquet",
 	}
 	err := sdk.Util.ParseConfig(ctx, cfg, underTest.Config(), s3Conn.Connector.NewSpecification().DestinationParams)
 	is.NoErr(err) // failed to parse the configuration
@@ -126,7 +129,10 @@ func TestLocalJSON(t *testing.T) {
 		config.ConfigKeyAWSSecretAccessKey: "secret",
 		config.ConfigKeyAWSRegion:          "us-west-2",
 		config.ConfigKeyAWSBucket:          "foobucket",
-		destination.ConfigKeyFormat:        "json",
+		// The Writer is replaced by a local one below; there is no store to
+		// probe.
+		destination.ConfigKeyConditionalWrites: "false",
+		destination.ConfigKeyFormat:            "json",
 	}
 	err := sdk.Util.ParseConfig(ctx, cfg, underTest.Config(), s3Conn.Connector.NewSpecification().DestinationParams)
 	is.NoErr(err) // failed to parse the configuration

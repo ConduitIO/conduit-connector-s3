@@ -44,11 +44,16 @@ type putCapture struct {
 	mu      sync.Mutex
 	puts    int
 	headers http.Header
+	seen    conditionalPuts
 }
 
 func (c *putCapture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_, _ = io.Copy(io.Discard, r.Body)
-	if r.Method == http.MethodPut {
+	if c.seen.refuse(w, r) {
+		return
+	}
+	// The Open probe's PutObjects (under .conduit-probe/) are not data writes.
+	if r.Method == http.MethodPut && !strings.Contains(r.URL.Path, "/.conduit-probe/") {
 		c.mu.Lock()
 		c.puts++
 		c.headers = r.Header.Clone()
@@ -234,8 +239,10 @@ func TestDestination_KMSPutErrorNamesTheKey(t *testing.T) {
 		destination.ConfigKeyFormat:               "json",
 		destination.ConfigKeyServerSideEncryption: "aws:kms",
 		destination.ConfigKeySSEKMSKeyID:          "no-such-key",
-		"sdk.schema.extract.key.enabled":          "false",
-		"sdk.schema.extract.payload.enabled":      "false",
+		// The store fails every PutObject; skip the Open probe to reach Write.
+		destination.ConfigKeyConditionalWrites: "false",
+		"sdk.schema.extract.key.enabled":       "false",
+		"sdk.schema.extract.payload.enabled":   "false",
 	}
 	d := destination.NewDestination()
 	if err := sdk.Util.ParseConfig(ctx, cfg, d.Config(), s3Conn.Connector.NewSpecification().DestinationParams); err != nil {

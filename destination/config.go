@@ -37,6 +37,10 @@ const (
 	// ConfigKeySSEKMSKeyID is the config name for the KMS key used with
 	// aws:kms or aws:kms:dsse server-side encryption.
 	ConfigKeySSEKMSKeyID = "aws.sseKmsKeyId"
+
+	// ConfigKeyConditionalWrites is the config name of the conditional-write
+	// switch (and of the Open probe that verifies the store enforces it).
+	ConfigKeyConditionalWrites = "conditionalWrites"
 )
 
 // Server-side encryption modes accepted by aws.serverSideEncryption. The empty
@@ -98,10 +102,14 @@ type Config struct {
 	// Object keys are unique by construction; this makes any collision fail
 	// loudly (a 412 can also be the AWS SDK retrying this writer's own
 	// write after a lost response: then the redelivered records are a
-	// duplicate, never a loss). Tested on MinIO; AWS S3 documents support. Set
-	// to false for a store that answers with
-	// s3.destination.conditional_writes_unsupported. A store that silently
-	// ignores the header writes unconditionally, without a warning.
+	// duplicate, never a loss). Tested on MinIO; AWS S3 documents support. At
+	// Open the destination probes the store: it writes an object under
+	// <prefix>/.conduit-probe/ twice with the header and refuses to start
+	// (s3.destination.conditional_writes_ignored) unless the second write is
+	// refused with 412, so a store that silently ignores the header is
+	// caught. The probe object is deleted again. Set to false for a store that
+	// answers with s3.destination.conditional_writes_unsupported or that
+	// ignores the header; that also turns the probe off.
 	ConditionalWrites bool `json:"conditionalWrites" default:"true"`
 	// The directory layout under the prefix (<name> is the object name,
 	// <UnixNano>-<writer id>-<counter>). "none" writes every batch to

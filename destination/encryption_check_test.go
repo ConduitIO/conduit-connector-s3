@@ -37,10 +37,14 @@ type encryptionStore struct {
 	status int
 	body   string
 	calls  atomic.Int32
+	seen   conditionalPuts
 }
 
 func (s *encryptionStore) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_, _ = io.Copy(io.Discard, r.Body)
+	if s.seen.refuse(w, r) {
+		return
+	}
 	if r.Method == http.MethodGet && r.URL.Query().Has("encryption") {
 		s.calls.Add(1)
 		w.Header().Set("Content-Type", "application/xml")

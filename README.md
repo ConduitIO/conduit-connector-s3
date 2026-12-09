@@ -211,9 +211,23 @@ object. The records of a refused write are not acknowledged:
   header (501, or a 400/405 that names it). Set `conditionalWrites: false`;
   keys stay unique by construction.
 
-A store that silently ignores `If-None-Match` writes unconditionally, with
-no warning; the protection then rests on the unique names alone. Tested on
-MinIO; AWS S3 documents support for conditional writes.
+**Open probe.** A store that ignores `If-None-Match` would overwrite silently,
+so at Open the destination writes a probe object
+`<prefix>/.conduit-probe/<uuid>` twice with `If-None-Match: *` and expects
+the second write to be refused with 412. Anything else refuses to open:
+`s3.destination.conditional_writes_ignored` (the second write succeeded;
+the store is named in the error) or `s3.destination.conditional_probe_failed`
+(the probe could not be classified, for example `s3:PutObject` is denied
+under `.conduit-probe/`). The probe is deleted again; if the credentials
+may not delete, Open still succeeds, logs
+`s3.destination.probe_not_deleted` with the key, and the few-byte object
+stays (a lifecycle rule on `.conduit-probe/` removes it; on a versioned
+bucket the probe leaves a noncurrent version and a delete marker). A source
+reading the same prefix would list such a leftover object. The probe costs
+two PUT requests and one DELETE per Open and is not cached across Opens.
+`conditionalWrites: false` is the opt-out for a store that ignores the
+header; it turns the probe off and the protection rests on the unique
+names alone.
 
 ### Formats
 
@@ -687,10 +701,14 @@ pipelines:
           # construction; this makes any collision fail loudly (a 412 can also
           # be the AWS SDK retrying this writer's own write after a lost
           # response: then the redelivered records are a duplicate, never a
-          # loss). Tested on MinIO; AWS S3 documents support. Set to false for a
-          # store that answers with
-          # s3.destination.conditional_writes_unsupported. A store that silently
-          # ignores the header writes unconditionally, without a warning.
+          # loss). Tested on MinIO; AWS S3 documents support. At Open the
+          # destination probes the store: it writes an object under
+          # <prefix>/.conduit-probe/ twice with the header and refuses to start
+          # (s3.destination.conditional_writes_ignored) unless the second write
+          # is refused with 412, so a store that silently ignores the header is
+          # caught. The probe object is deleted again. Set to false for a store
+          # that answers with s3.destination.conditional_writes_unsupported or
+          # that ignores the header; that also turns the probe off.
           # Type: bool
           # Required: no
           conditionalWrites: "true"
