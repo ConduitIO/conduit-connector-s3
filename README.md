@@ -1,5 +1,32 @@
 # Conduit Connector S3
 
+## Compatible systems
+
+A store is listed as compatible only when a CI job runs this connector's
+integration suite against it. The jobs are in `.github/workflows/test.yml`, the
+MinIO image is pinned by digest, and nothing here is claimed from a vendor's
+documentation.
+
+| System | Version tested | Result | Caveats |
+| --- | --- | --- | --- |
+| Amazon S3 | the service | Pass (`test` job, real AWS credentials, `S3_ALLOW_REAL_AWS=1`) | |
+| MinIO | `pgsty/minio` RELEASE.2026-08-04T00-00-00Z | Pass: `minio` job (`TestS3MinIO*`, `TestSource_*`, `TestMinIO_*`, ambient credentials against a TLS MinIO) and `acceptance-v2` | Upstream MinIO stopped publishing images, so CI runs `pgsty/minio`, a community build of the same server. Path-style addressing is required (`aws.pathStyle`) unless `MINIO_DOMAIN` is set. SSE-S3 needs a KMS key configured on the server. |
+| Ceph RGW | | Untested | Not run: Ceph has no single-container image light enough for a CI job. Not claimed. |
+| Cloudflare R2, Backblaze B2, Wasabi | | Untested, needs account | Not claimed. They need a cloud account, which CI does not have. |
+
+What the MinIO jobs prove about the refusals, rather than degrading:
+
+- Overwrite protection: `conditionalWrites` (default true) sends `If-None-Match: *`
+  with every `PutObject`; `TestS3MinIO_TwoDestinationsNeverOverwrite` has two
+  destinations writing the same prefix and checks no object is replaced. A store
+  that rejects the header stops the destination with
+  `s3.destination.conditional_writes_unsupported`. A store that accepts the
+  header and ignores it is not detected, so a store is listed here only after a
+  test like this one passes against it.
+- Versioning: a bucket without versioning is refused by the source
+  (`TestMinIO_VersioningRefusedWithoutOptIn`), and a bucket whose versioning is
+  suspended while the source runs stops it (`TestMinIO_VersioningSuspendedWhileRunning`).
+
 <!-- readmegen:description -->
 The S3 connector is one of [Conduit](https://github.com/ConduitIO/conduit)
 builtin plugins. It provides both, a source and a destination S3 connectors.
