@@ -353,3 +353,46 @@ func TestS3MinIO_TwoDestinationsNeverOverwrite(t *testing.T) {
 	}
 	is.Equal(objects, len(ds)*n) // one object per acked batch: none overwritten
 }
+
+// Open probes the store for If-None-Match: * enforcement (two conditional
+// PutObjects of one key under <prefix>/.conduit-probe/, the second must be
+// 412). MinIO enforces it, so Open passes, and the probe object is deleted
+// again: nothing under the prefix remains.
+func TestS3MinIO_ConditionalWriteProbe(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	endpoint := os.Getenv(EnvMinIOEndpoint)
+	if endpoint == "" {
+		t.Skipf("%v env var must be set", EnvMinIOEndpoint)
+	}
+	requireNoSDKEndpointEnv(t)
+	env := getEnv(EnvAWSAccessKeyID, EnvAWSSecretAccessKey, EnvAWSS3Bucket, EnvAWSRegion)
+	failOnEmptyEnv(t, env)
+	bucket := env[EnvAWSS3Bucket]
+	env[EnvMinIOEndpoint] = endpoint
+	s3Client := newPathStyleS3Client(t, env)
+	_, err := s3Client.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String(bucket)})
+	if err != nil && !strings.Contains(err.Error(), "BucketAlreadyOwnedByYou") && !strings.Contains(err.Error(), "BucketAlreadyExists") {
+		t.Fatalf("create bucket: %v", err)
+	}
+	prefix := "probe-" + uuid.NewString()
+	d := destination.NewDestination()
+	is.NoErr(sdk.Util.ParseConfig(ctx, map[string]string{
+		config.ConfigKeyAWSAccessKeyID:       env[EnvAWSAccessKeyID],
+		config.ConfigKeyAWSSecretAccessKey:   env[EnvAWSSecretAccessKey],
+		config.ConfigKeyAWSRegion:            env[EnvAWSRegion],
+		config.ConfigKeyAWSBucket:            bucket,
+		config.ConfigKeyAWSEndpoint:          endpoint,
+		config.ConfigKeyAWSPathStyle:         "true",
+		config.ConfigKeyPrefix:               prefix,
+		destination.ConfigKeyFormat:          "json",
+		"sdk.schema.extract.key.enabled":     "false",
+		"sdk.schema.extract.payload.enabled": "false",
+	}, d.Config(), s3Conn.Connector.NewSpecification().DestinationParams))
+	is.NoErr(d.Open(ctx)) // MinIO enforces the condition: the probe passes
+	t.Cleanup(func() { _ = d.Teardown(ctx) })
+
+	out, err := s3Client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{Bucket: aws.String(bucket), Prefix: aws.String(prefix + "/")})
+	is.NoErr(err)
+	is.Equal(len(out.Contents), 0) // the probe object was deleted
+}

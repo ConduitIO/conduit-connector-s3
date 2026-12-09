@@ -35,6 +35,7 @@ import (
 	s3config "github.com/conduitio/conduit-connector-s3/config"
 	"github.com/conduitio/conduit-connector-s3/destination/format"
 	"github.com/conduitio/conduit-connector-s3/internal/logsafe"
+	"github.com/google/uuid"
 )
 
 // S3FilesWrittenLength defines the number of last filenames an S3 Writer keep
@@ -84,6 +85,29 @@ var ErrConditionalConflict = errors.New("s3.destination.conditional_conflict")
 // ErrConditionalWritesUnsupported is the stable error code of a store that
 // does not support conditional PutObject (If-None-Match: *).
 var ErrConditionalWritesUnsupported = errors.New("s3.destination.conditional_writes_unsupported")
+
+// ErrConditionalWritesIgnored is the stable error code of a store that accepted
+// a second PutObject with If-None-Match: * on a key that already existed. Such a
+// store overwrites silently, so the protection of conditionalWrites does not
+// exist there: Open refuses instead of running without it.
+var ErrConditionalWritesIgnored = errors.New("s3.destination.conditional_writes_ignored")
+
+// ErrReservedKey is the stable error code of a write refused because its key
+// would have the shape of a probe object, which sources skip.
+var ErrReservedKey = errors.New("s3.destination.reserved_key")
+
+// ErrConditionalProbeFailed is the stable error code of an Open probe whose
+// outcome could not be classified (for example a denied PutObject under the
+// probe prefix): the connector cannot tell whether the store enforces
+// If-None-Match: *, so it does not start.
+var ErrConditionalProbeFailed = errors.New("s3.destination.conditional_probe_failed")
+
+// ProbePrefix is the directory, under the key prefix, where Open writes its
+// conditional-write probe objects.
+const ProbePrefix = s3config.ProbeDir
+
+// errCodePreconditionFailed is the S3 error code of a refused condition.
+const errCodePreconditionFailed = "PreconditionFailed"
 
 var _ Writer = (*S3)(nil)
 
@@ -181,32 +205,13 @@ func (w *S3) Write(ctx context.Context, batch *Batch) error {
 	// path.Join drops empty elements, so no prefix and no directory give
 	// the bare name as before.
 	key = path.Join(w.KeyPrefix, batch.Dir, key)
+	// Invariant 6: the source skips keys of the probe shape. Object names are
+	// never UUIDs, so this cannot happen; it fails closed if it ever does.
+	if s3config.IsProbeKey(key) {
+		return fmt.Errorf("%w: the object key would match the reserved probe shape %s/<uuid>", ErrReservedKey, ProbePrefix)
+	}
 
-	input := &s3.PutObjectInput{
-		Bucket:             aws.String(w.Bucket),
-		Key:                aws.String(key),
-		ACL:                types.ObjectCannedACLPrivate, // TODO: config?
-		Body:               bytes.NewReader(batchBytes),
-		ContentLength:      aws.Int64(int64(len(batchBytes))),
-		ContentType:        aws.String(batch.Format.MimeType()),
-		ContentDisposition: aws.String("attachment"),
-	}
-	// No encryption header unless one is configured: an explicit header
-	// overrides the bucket's default encryption, and the hardcoded AES256 that
-	// used to be here silently replaced an SSE-KMS bucket default with SSE-S3
-	// (#1047).
-	if w.ServerSideEncryption != "" {
-		input.ServerSideEncryption = w.ServerSideEncryption
-	}
-	if w.SSEKMSKeyID != "" {
-		input.SSEKMSKeyId = aws.String(w.SSEKMSKeyID)
-	}
-	if w.ConditionalWrites {
-		// Invariant 1 and 3: never replace an object whose records may
-		// already be acknowledged. Keys are unique by construction; this makes
-		// any collision that still happens fail loudly instead.
-		input.IfNoneMatch = aws.String("*")
-	}
+	input := w.putInput(key, batchBytes, batch.Format.MimeType())
 
 	_, err := w.Client.PutObject(ctx, input)
 	if err != nil {
@@ -243,6 +248,38 @@ func (w *S3) Write(ctx context.Context, batch *Batch) error {
 	w.Position = batch.Records[batch.Written(refused)-1].Position
 
 	return refused
+}
+
+// putInput builds the PutObject of one object, with the encryption and
+// conditional headers of this writer. The Open probe uses it too, so the probe
+// is refused or accepted by exactly the bucket policy the real writes meet.
+func (w *S3) putInput(key string, body []byte, contentType string) *s3.PutObjectInput {
+	input := &s3.PutObjectInput{
+		Bucket:             aws.String(w.Bucket),
+		Key:                aws.String(key),
+		ACL:                types.ObjectCannedACLPrivate, // TODO: config?
+		Body:               bytes.NewReader(body),
+		ContentLength:      aws.Int64(int64(len(body))),
+		ContentType:        aws.String(contentType),
+		ContentDisposition: aws.String("attachment"),
+	}
+	// No encryption header unless one is configured: an explicit header
+	// overrides the bucket's default encryption, and the hardcoded AES256 that
+	// used to be here silently replaced an SSE-KMS bucket default with SSE-S3
+	// (#1047).
+	if w.ServerSideEncryption != "" {
+		input.ServerSideEncryption = w.ServerSideEncryption
+	}
+	if w.SSEKMSKeyID != "" {
+		input.SSEKMSKeyId = aws.String(w.SSEKMSKeyID)
+	}
+	if w.ConditionalWrites {
+		// Invariant 1 and 3: never replace an object whose records may
+		// already be acknowledged. Keys are unique by construction; this makes
+		// any collision that still happens fail loudly instead.
+		input.IfNoneMatch = aws.String("*")
+	}
+	return input
 }
 
 // errCodeNoBucketEncryption is the S3 error code of GetBucketEncryption for a
@@ -314,7 +351,7 @@ func (w *S3) conditionalWriteError(err error, key string) error {
 		status = re.HTTPStatusCode()
 	}
 	switch {
-	case code == "PreconditionFailed" || status == http.StatusPreconditionFailed:
+	case code == errCodePreconditionFailed || status == http.StatusPreconditionFailed:
 		// Invariant 1: the records are nacked, never acked against an
 		// object this write did not create.
 		return fmt.Errorf("%w: the object already exists (bucket %q, key hash %s), so it was not overwritten and the records are not acknowledged. "+
@@ -339,6 +376,81 @@ func (w *S3) conditionalWriteError(err error, key string) error {
 func mentionsCondition(msg string) bool {
 	m := strings.ToLower(msg)
 	return strings.Contains(m, "if-none-match") || strings.Contains(m, "conditional")
+}
+
+// ProbeConditionalWrites checks that the store enforces If-None-Match: * on
+// PutObject. It writes a probe object <prefix>/.conduit-probe/<uuid> twice with
+// the header and expects the second write to be refused with 412. It returns
+// nil only for that outcome; a store that accepts the second write returns
+// ErrConditionalWritesIgnored, and an outcome it cannot classify returns
+// ErrConditionalProbeFailed (or the unsupported / conflict codes of
+// conditionalWriteError). The probe object is deleted afterwards; a failed
+// delete is not an error of the probe and is returned as cleanupErr with the
+// probe key, so the caller can log where it lives.
+//
+// It does nothing when ConditionalWrites is off.
+func (w *S3) ProbeConditionalWrites(ctx context.Context, endpoint string) (probeKey string, cleanupErr, err error) {
+	if !w.ConditionalWrites {
+		return "", nil, nil
+	}
+	probeKey = path.Join(w.KeyPrefix, ProbePrefix, uuid.NewString())
+	defer func() {
+		// Best effort, with its own deadline so a cancelled Open still tries.
+		dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		if _, derr := w.Client.DeleteObject(dctx, &s3.DeleteObjectInput{Bucket: aws.String(w.Bucket), Key: aws.String(probeKey)}); derr != nil {
+			cleanupErr = w.auth.Scrub(ctx, derr)
+		}
+	}()
+
+	put := func() error {
+		_, perr := w.Client.PutObject(ctx, w.putInput(probeKey, []byte("conduit-probe"), "text/plain"))
+		return perr
+	}
+	where := fmt.Sprintf("bucket %q, endpoint %q", w.Bucket, endpoint)
+
+	if perr := put(); perr != nil {
+		if isPreconditionFailed(perr) {
+			// A unique key refused as existing: the store enforces the
+			// condition (the SDK retried a write whose response was lost).
+			return probeKey, nil, nil
+		}
+		return probeKey, nil, w.auth.Scrub(ctx, w.probeError(perr, where, "first"))
+	}
+	perr := put()
+	switch {
+	case perr == nil:
+		// Invariant 1 and 3: without an enforced condition a redelivered
+		// batch could replace an object whose records were acknowledged.
+		// guard: conditional-write-probe tests=TestProbeConditionalWrites_IgnoredIsRefused|TestDestination_Open_RefusesStoreIgnoringConditionalWrites
+		return probeKey, nil, fmt.Errorf("%w: the store ignored If-None-Match: * and overwrote an existing object (%s), so conditional writes give no protection there. "+
+			"Use a store that enforces conditional PutObject, or set conditionalWrites to false to accept unconditional writes (keys stay unique by construction, but a key collision would overwrite an acknowledged object silently)",
+			ErrConditionalWritesIgnored, where)
+	case isPreconditionFailed(perr):
+		return probeKey, nil, nil
+	default:
+		return probeKey, nil, w.auth.Scrub(ctx, w.probeError(perr, where, "second"))
+	}
+}
+
+func isPreconditionFailed(err error) bool {
+	var apiErr smithy.APIError
+	if errors.As(err, &apiErr) && apiErr.ErrorCode() == errCodePreconditionFailed {
+		return true
+	}
+	var re interface{ HTTPStatusCode() int }
+	return errors.As(err, &re) && re.HTTPStatusCode() == http.StatusPreconditionFailed
+}
+
+// probeError classifies a failed probe write. The codes the real write path
+// uses keep their meaning; anything else is ErrConditionalProbeFailed.
+func (w *S3) probeError(err error, where, which string) error {
+	if cerr := w.conditionalWriteError(err, ProbePrefix); cerr != nil {
+		return fmt.Errorf("conditional-write probe (%s): %w", where, cerr)
+	}
+	return fmt.Errorf("%w: the %s probe PutObject of %s/%s failed, so Open cannot tell whether the store enforces If-None-Match: * (%s); "+
+		"grant s3:PutObject and s3:DeleteObject on that prefix, or set conditionalWrites to false: %w",
+		ErrConditionalProbeFailed, which, w.KeyPrefix, ProbePrefix, where, err)
 }
 
 // LastPosition returns the last persisted position

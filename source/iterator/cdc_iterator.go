@@ -21,12 +21,14 @@ import (
 	"fmt"
 	"io"
 	"sort"
+	"sync/atomic"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/conduitio/conduit-commons/opencdc"
+	"github.com/conduitio/conduit-connector-s3/config"
 	"github.com/conduitio/conduit-connector-s3/internal/logsafe"
 	"github.com/conduitio/conduit-connector-s3/source/position"
 	sdk "github.com/conduitio/conduit-connector-sdk"
@@ -102,6 +104,10 @@ type CDCIterator struct {
 	cfg    CDCConfig
 	client *s3.Client
 	log    *zerolog.Logger
+
+	// probeSkipped counts destination probe objects and delete markers
+	// skipped (see versionCollector).
+	probeSkipped atomic.Int64
 
 	s     position.Tuple
 	early []position.EarlyEntry
@@ -550,7 +556,7 @@ func (w *CDCIterator) matchesTracked(c candidate) bool {
 func (w *CDCIterator) plan(ctx context.Context, uploads []types.MultipartUpload, tu, host time.Time) (pollPlan, error) {
 	in := &s3.ListObjectVersionsInput{Bucket: aws.String(w.cfg.Bucket), Prefix: aws.String(w.cfg.Prefix)}
 	pl := &planner{w: w, settled: &maxHeap{}, early: &maxHeap{}, room: w.cfg.MaxEarlyObjects - len(w.early), matched: map[trackedID]struct{}{}}
-	col := &versionCollector{consider: pl.consider}
+	col := &versionCollector{consider: pl.consider, onProbe: w.skippedProbe}
 	for first := true; ; first = false {
 		out, err := w.client.ListObjectVersions(ctx, in)
 		if err != nil {
@@ -803,9 +809,18 @@ func sortedAsc(h *maxHeap) []candidate {
 // Versions of a key are contiguous in the listing, also across pages.
 type versionCollector struct {
 	consider func(candidate)
+	// onProbe is called for every skipped destination probe object or its
+	// delete marker; may be nil.
+	onProbe  func(key string)
 	curKey   string
 	curOlder bool
 	pending  *candidate
+}
+
+func (c *versionCollector) skipProbe(key string) {
+	if c.onProbe != nil {
+		c.onProbe(key)
+	}
 }
 
 func (c *versionCollector) flush() {
@@ -816,6 +831,12 @@ func (c *versionCollector) flush() {
 }
 
 func (c *versionCollector) version(v *types.ObjectVersion) {
+	// Invariant 6: the destination's Open probe objects are not data (exact
+	// shape only, see config.IsProbeKey).
+	if config.IsProbeKey(aws.ToString(v.Key)) {
+		c.skipProbe(aws.ToString(v.Key))
+		return
+	}
 	if aws.ToString(v.Key) != c.curKey {
 		c.flush()
 		c.curKey, c.curOlder = aws.ToString(v.Key), false
@@ -845,6 +866,12 @@ func (c *versionCollector) version(v *types.ObjectVersion) {
 }
 
 func (c *versionCollector) deleteMarker(v *types.DeleteMarkerEntry) {
+	// Invariant 6: deleting a probe object leaves a delete marker; it is not a
+	// delete record.
+	if config.IsProbeKey(aws.ToString(v.Key)) {
+		c.skipProbe(aws.ToString(v.Key))
+		return
+	}
 	if !aws.ToBool(v.IsLatest) || v.LastModified == nil {
 		return
 	}
@@ -856,4 +883,11 @@ func (c *versionCollector) deleteMarker(v *types.DeleteMarkerEntry) {
 		key: aws.ToString(v.Key), versionID: vid,
 		modified: v.LastModified.UTC().Truncate(time.Millisecond), operation: opencdc.OperationDelete,
 	})
+}
+
+// skippedProbe logs and counts a skipped destination probe object.
+func (w *CDCIterator) skippedProbe(key string) {
+	w.probeSkipped.Add(1)
+	w.log.Debug().Str("code", "s3.source.probe_object_skipped").Str("key_hash", logsafe.KeyHash([]byte(key))).
+		Int64("skipped_total", w.probeSkipped.Load()).Msg("skipped a destination probe object")
 }

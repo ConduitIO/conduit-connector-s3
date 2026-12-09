@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sync/atomic"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -30,6 +31,7 @@ import (
 	"github.com/aws/smithy-go/middleware"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/conduitio/conduit-commons/opencdc"
+	"github.com/conduitio/conduit-connector-s3/config"
 	"github.com/conduitio/conduit-connector-s3/internal/logsafe"
 	"github.com/conduitio/conduit-connector-s3/source/position"
 	sdk "github.com/conduitio/conduit-connector-sdk"
@@ -91,6 +93,10 @@ type SnapshotIterator struct {
 	cfg    SnapshotConfig
 	client *s3.Client
 	log    *zerolog.Logger
+
+	// probeSkipped counts destination probe objects skipped (see
+	// belongsToSnapshot).
+	probeSkipped atomic.Int64
 
 	started bool
 	cut     time.Time
@@ -274,6 +280,16 @@ func (w *SnapshotIterator) Next(ctx context.Context) (opencdc.Record, error) {
 // snapshot: settled at the start, and not the completed version of a tracked
 // upload (change capture delivers those, design "Tracked uploads").
 func (w *SnapshotIterator) belongsToSnapshot(o types.Object) bool {
+	// Invariant 6: a leaked Open probe object of the destination is not data.
+	// Only the exact probe shape (<prefix>/.conduit-probe/<uuid-v4>) is
+	// skipped; every other key is a record.
+	// guard: source-skips-probe-objects tests=TestSnapshot_LeakedProbeObjectIsNotEmitted|TestCDC_LeakedProbeObjectIsNotEmitted
+	if config.IsProbeKey(aws.ToString(o.Key)) {
+		w.probeSkipped.Add(1)
+		w.log.Debug().Str("code", "s3.source.probe_object_skipped").Str("key_hash", logsafe.KeyHash([]byte(aws.ToString(o.Key)))).
+			Int64("skipped_total", w.probeSkipped.Load()).Msg("skipped a destination probe object")
+		return false
+	}
 	if o.LastModified == nil || o.LastModified.After(w.cut) {
 		return false
 	}

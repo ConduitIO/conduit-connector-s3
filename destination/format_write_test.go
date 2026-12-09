@@ -47,6 +47,7 @@ import (
 type objectCapture struct {
 	mu     sync.Mutex
 	status int
+	seen   conditionalPuts
 	keys   []string
 	bodies [][]byte
 	types  []string
@@ -56,12 +57,16 @@ func (p *objectCapture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	body, _ := io.ReadAll(r.Body)
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.status == 0 && p.seen.refuse(w, r) {
+		return
+	}
 	if p.status != 0 && p.status != http.StatusOK {
 		w.WriteHeader(p.status)
 		_, _ = w.Write([]byte(`<?xml version="1.0"?><Error><Code>AccessDenied</Code><Message>injected</Message></Error>`))
 		return
 	}
-	if r.Method == http.MethodPut {
+	// The Open probe writes under .conduit-probe/; the tests count data objects.
+	if r.Method == http.MethodPut && !config.IsProbeKey(r.URL.Path) {
 		p.keys = append(p.keys, r.URL.Path)
 		p.bodies = append(p.bodies, body)
 		p.types = append(p.types, r.Header.Get("Content-Type"))
@@ -154,7 +159,9 @@ func TestWrite_PutObjectFailureReportsNothing(t *testing.T) {
 	srv := &objectCapture{status: http.StatusForbidden}
 	ts := httptest.NewServer(srv)
 	defer ts.Close()
-	d := openAgainst(ctx, t, ts.URL, map[string]string{destination.ConfigKeyFormat: "bytearray"})
+	// The store fails every PutObject, so the Open probe would refuse it:
+	// turn the probe off to reach the Write path this test is about.
+	d := openAgainst(ctx, t, ts.URL, map[string]string{destination.ConfigKeyFormat: "bytearray", destination.ConfigKeyConditionalWrites: "false"})
 	tombstone := opencdc.Record{Operation: opencdc.OperationDelete, Position: opencdc.Position("p1"), Key: opencdc.RawData("k")}
 
 	n, err := d.Write(ctx, []opencdc.Record{raw("p0", "a"), tombstone})

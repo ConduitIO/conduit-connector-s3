@@ -274,8 +274,11 @@ func TestAmbientCredentials_PutObjectRedirectNotFollowed(t *testing.T) {
 	// aws.serverSideEncryption is set so Open does not probe the bucket's
 	// default encryption (GetBucketEncryption); that would be a second request
 	// to the first server and would hide the PutObject behavior under test.
+	// conditionalWrites is off for the same reason: its Open probe would make
+	// the refused redirect fail Open (still fail closed, and covered by the
+	// destination tests) instead of reaching the write path this test is about.
 	ackErr := writeOneRecord(ambientCtx(t, rig.firstURL), t, redirectCfg(rig.firstURL,
-		map[string]string{"aws.serverSideEncryption": "AES256"}))
+		map[string]string{"aws.serverSideEncryption": "AES256", "conditionalWrites": "false"}))
 	is.True(ackErr != "")
 	is.Equal(rig.secondHits.Load(), int32(0))
 	is.Equal(rig.firstHits.Load(), int32(1))
