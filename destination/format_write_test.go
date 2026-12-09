@@ -66,7 +66,7 @@ func (p *objectCapture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// The Open probe writes under .conduit-probe/; the tests count data objects.
-	if r.Method == http.MethodPut && !strings.Contains(r.URL.Path, "/.conduit-probe/") {
+	if r.Method == http.MethodPut && !config.IsProbeKey(r.URL.Path) {
 		p.keys = append(p.keys, r.URL.Path)
 		p.bodies = append(p.bodies, body)
 		p.types = append(p.types, r.Header.Get("Content-Type"))

@@ -222,8 +222,15 @@ under `.conduit-probe/`). The probe is deleted again; if the credentials
 may not delete, Open still succeeds, logs
 `s3.destination.probe_not_deleted` with the key, and the few-byte object
 stays (a lifecycle rule on `.conduit-probe/` removes it; on a versioned
-bucket the probe leaves a noncurrent version and a delete marker). A source
-reading the same prefix would list such a leftover object. The probe costs
+bucket the probe leaves a noncurrent version and a delete marker; on an
+object-lock bucket the locked probe version stays until its retention ends,
+one per Open). The key shape `<prefix>/.conduit-probe/<uuid-v4>` is
+reserved: the source skips exactly that shape (logged at debug level as
+`s3.source.probe_object_skipped`) and emits every other key, including
+other objects under a directory named `.conduit-probe`. The destination
+never writes that shape, because its object names are
+`<UnixNano>-<writer id>-<counter>.<ext>`, and it refuses with
+`s3.destination.reserved_key` if one ever would. The probe costs
 two PUT requests and one DELETE per Open and is not cached across Opens.
 `conditionalWrites: false` is the opt-out for a store that ignores the
 header; it sends plain PutObjects and turns the probe off, and Open logs

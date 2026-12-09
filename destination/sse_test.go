@@ -53,7 +53,7 @@ func (c *putCapture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// The Open probe's PutObjects (under .conduit-probe/) are not data writes.
-	if r.Method == http.MethodPut && !strings.Contains(r.URL.Path, "/.conduit-probe/") {
+	if r.Method == http.MethodPut && !config.IsProbeKey(r.URL.Path) {
 		c.mu.Lock()
 		c.puts++
 		c.headers = r.Header.Clone()

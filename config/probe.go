@@ -14,16 +14,50 @@
 
 package config
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/google/uuid"
+)
 
 // ProbeDir is the directory, under the destination's key prefix, where the
-// destination's Open probe writes its temporary conditional-write objects. It
-// is reserved: the source never emits a record for an object under it, so a
-// probe object that could not be deleted is never read as data (invariant 6).
+// destination's Open probe writes its temporary conditional-write objects.
 const ProbeDir = ".conduit-probe"
 
-// IsProbeKey reports whether key is under a reserved probe directory, at the
-// bucket root or below any prefix.
+// IsProbeKey reports whether key has exactly the shape of a destination probe
+// object: <anything>/.conduit-probe/<uuid-v4>, with the UUID as the last path
+// segment and nothing after it. Only that shape is reserved. A key under a
+// .conduit-probe directory with any other name is user data and is not matched
+// (a collection, prefix or path-format literal may legitimately be named
+// .conduit-probe).
+//
+// The destination never writes a key of this shape: its object names are
+// <UnixNano>-<writer id>-<counter>.<ext>, which is not a UUID. So the source
+// skipping this shape cannot skip a record the destination wrote, and the
+// destination needs no escaping of collections, prefixes or path formats.
 func IsProbeKey(key string) bool {
-	return strings.HasPrefix(key, ProbeDir+"/") || strings.Contains(key, "/"+ProbeDir+"/")
+	dir, name, ok := cutLast(key)
+	if !ok || !isUUIDv4(name) {
+		return false
+	}
+	if _, last, hasParent := cutLast(dir); hasParent {
+		return last == ProbeDir
+	}
+	return dir == ProbeDir
+}
+
+func cutLast(s string) (head, tail string, ok bool) {
+	i := strings.LastIndexByte(s, '/')
+	if i < 0 {
+		return s, "", false
+	}
+	return s[:i], s[i+1:], true
+}
+
+func isUUIDv4(s string) bool {
+	if len(s) != 36 || s != strings.ToLower(s) {
+		return false
+	}
+	u, err := uuid.Parse(s)
+	return err == nil && u.Version() == 4
 }

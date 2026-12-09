@@ -92,6 +92,10 @@ var ErrConditionalWritesUnsupported = errors.New("s3.destination.conditional_wri
 // exist there: Open refuses instead of running without it.
 var ErrConditionalWritesIgnored = errors.New("s3.destination.conditional_writes_ignored")
 
+// ErrReservedKey is the stable error code of a write refused because its key
+// would have the shape of a probe object, which sources skip.
+var ErrReservedKey = errors.New("s3.destination.reserved_key")
+
 // ErrConditionalProbeFailed is the stable error code of an Open probe whose
 // outcome could not be classified (for example a denied PutObject under the
 // probe prefix): the connector cannot tell whether the store enforces
@@ -201,6 +205,11 @@ func (w *S3) Write(ctx context.Context, batch *Batch) error {
 	// path.Join drops empty elements, so no prefix and no directory give
 	// the bare name as before.
 	key = path.Join(w.KeyPrefix, batch.Dir, key)
+	// Invariant 6: the source skips keys of the probe shape. Object names are
+	// never UUIDs, so this cannot happen; it fails closed if it ever does.
+	if s3config.IsProbeKey(key) {
+		return fmt.Errorf("%w: the object key would match the reserved probe shape %s/<uuid>", ErrReservedKey, ProbePrefix)
+	}
 
 	input := w.putInput(key, batchBytes, batch.Format.MimeType())
 
