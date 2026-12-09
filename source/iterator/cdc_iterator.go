@@ -27,6 +27,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/conduitio/conduit-commons/opencdc"
+	"github.com/conduitio/conduit-connector-s3/config"
 	"github.com/conduitio/conduit-connector-s3/internal/logsafe"
 	"github.com/conduitio/conduit-connector-s3/source/position"
 	sdk "github.com/conduitio/conduit-connector-sdk"
@@ -816,6 +817,10 @@ func (c *versionCollector) flush() {
 }
 
 func (c *versionCollector) version(v *types.ObjectVersion) {
+	// Invariant 6: the destination's Open probe objects are not data.
+	if config.IsProbeKey(aws.ToString(v.Key)) {
+		return
+	}
 	if aws.ToString(v.Key) != c.curKey {
 		c.flush()
 		c.curKey, c.curOlder = aws.ToString(v.Key), false
@@ -845,6 +850,11 @@ func (c *versionCollector) version(v *types.ObjectVersion) {
 }
 
 func (c *versionCollector) deleteMarker(v *types.DeleteMarkerEntry) {
+	// Invariant 6: deleting a probe object leaves a delete marker; it is not a
+	// delete record.
+	if config.IsProbeKey(aws.ToString(v.Key)) {
+		return
+	}
 	if !aws.ToBool(v.IsLatest) || v.LastModified == nil {
 		return
 	}

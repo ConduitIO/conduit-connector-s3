@@ -100,7 +100,7 @@ var ErrConditionalProbeFailed = errors.New("s3.destination.conditional_probe_fai
 
 // ProbePrefix is the directory, under the key prefix, where Open writes its
 // conditional-write probe objects.
-const ProbePrefix = ".conduit-probe"
+const ProbePrefix = s3config.ProbeDir
 
 // errCodePreconditionFailed is the S3 error code of a refused condition.
 const errCodePreconditionFailed = "PreconditionFailed"

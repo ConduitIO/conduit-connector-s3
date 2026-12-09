@@ -109,7 +109,11 @@ type Config struct {
 	// refused with 412, so a store that silently ignores the header is
 	// caught. The probe object is deleted again. Set to false for a store that
 	// answers with s3.destination.conditional_writes_unsupported or that
-	// ignores the header; that also turns the probe off.
+	// ignores the header. That sends plain PutObjects and turns the probe off:
+	// the store then silently overwrites an existing key. Keys stay unique by
+	// construction, so a redelivered batch is a new object (a duplicate, never
+	// a loss); only a key collision would overwrite an acknowledged object.
+	// Open logs s3.destination.conditional_writes_off.
 	ConditionalWrites bool `json:"conditionalWrites" default:"true"`
 	// The directory layout under the prefix (<name> is the object name,
 	// <UnixNano>-<writer id>-<counter>). "none" writes every batch to

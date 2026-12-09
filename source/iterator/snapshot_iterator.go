@@ -30,6 +30,7 @@ import (
 	"github.com/aws/smithy-go/middleware"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/conduitio/conduit-commons/opencdc"
+	"github.com/conduitio/conduit-connector-s3/config"
 	"github.com/conduitio/conduit-connector-s3/internal/logsafe"
 	"github.com/conduitio/conduit-connector-s3/source/position"
 	sdk "github.com/conduitio/conduit-connector-sdk"
@@ -274,6 +275,11 @@ func (w *SnapshotIterator) Next(ctx context.Context) (opencdc.Record, error) {
 // snapshot: settled at the start, and not the completed version of a tracked
 // upload (change capture delivers those, design "Tracked uploads").
 func (w *SnapshotIterator) belongsToSnapshot(o types.Object) bool {
+	// Invariant 6: a leaked Open probe object of the destination is not data.
+	// guard: source-skips-probe-objects tests=TestSnapshot_LeakedProbeObjectIsNotEmitted|TestCDC_LeakedProbeObjectIsNotEmitted
+	if config.IsProbeKey(aws.ToString(o.Key)) {
+		return false
+	}
 	if o.LastModified == nil || o.LastModified.After(w.cut) {
 		return false
 	}

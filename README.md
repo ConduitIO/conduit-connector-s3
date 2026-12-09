@@ -226,8 +226,11 @@ bucket the probe leaves a noncurrent version and a delete marker). A source
 reading the same prefix would list such a leftover object. The probe costs
 two PUT requests and one DELETE per Open and is not cached across Opens.
 `conditionalWrites: false` is the opt-out for a store that ignores the
-header; it turns the probe off and the protection rests on the unique
-names alone.
+header; it sends plain PutObjects and turns the probe off, and Open logs
+`s3.destination.conditional_writes_off`. The store then overwrites an
+existing key silently. Keys are unique by construction, so a redelivered
+batch is written as a new object (a duplicate, never a loss); only a key
+collision would overwrite an acknowledged object.
 
 ### Formats
 
@@ -708,7 +711,12 @@ pipelines:
           # is refused with 412, so a store that silently ignores the header is
           # caught. The probe object is deleted again. Set to false for a store
           # that answers with s3.destination.conditional_writes_unsupported or
-          # that ignores the header; that also turns the probe off.
+          # that ignores the header. That sends plain PutObjects and turns the
+          # probe off: the store then silently overwrites an existing key. Keys
+          # stay unique by construction, so a redelivered batch is a new object
+          # (a duplicate, never a loss); only a key collision would overwrite an
+          # acknowledged object. Open logs
+          # s3.destination.conditional_writes_off.
           # Type: bool
           # Required: no
           conditionalWrites: "true"

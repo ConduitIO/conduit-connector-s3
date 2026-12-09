@@ -137,6 +137,10 @@ func (d *Destination) Open(ctx context.Context) error {
 // per Open and not cached anywhere else. A probe object that could not be
 // deleted is logged with its key; it is harmless but lives under the prefix.
 func (d *Destination) probeConditionalWrites(ctx context.Context, w *writer.S3) error {
+	if !d.config.ConditionalWrites {
+		sdk.Logger(ctx).Warn().Str("code", "s3.destination.conditional_writes_off").Str("bucket", d.config.AWSBucket).
+			Msg("conditionalWrites is false: PutObject is unconditional, so the store would silently overwrite an existing object of the same key. Keys are unique by construction (write time, random writer id, counter), so a redelivered batch is written as a new object (duplicate, never loss); only a key collision would overwrite")
+	}
 	key, cleanupErr, err := w.ProbeConditionalWrites(ctx, d.config.AWSEndpoint)
 	if cleanupErr != nil {
 		sdk.Logger(ctx).Warn().Err(cleanupErr).Str("code", "s3.destination.probe_not_deleted").
