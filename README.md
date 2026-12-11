@@ -788,7 +788,7 @@ pipelines:
           # separator the data cannot contain, or use json or parquet.
           # Type: string
           # Required: no
-          format.bytearray.separator: "\\n"
+          format.bytearray.separator: "\n"
           # The directory layout under the prefix (<name> is the object name,
           # <UnixNano>-<writer id>-<counter>). "none" writes every batch to
           # <prefix>/<name>.<ext>, as earlier versions do. The others reproduce
