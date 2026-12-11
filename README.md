@@ -198,6 +198,22 @@ The connector goes through two modes.
   snapshot and in CDC. Values of `lookbackPeriod` above 1h log a warning and
   above 24h are rejected.
 
+### Source errors at `Open`
+
+These stop the source at `Open`, with the code in the error:
+
+- `s3.source.multipart_listing_denied`: `cdc.multipartHold` is `true` (the default) and listing in-progress multipart
+  uploads under the prefix was denied. Without that listing an upload that runs longer than `lookbackPeriod` can be
+  missed. Grant `s3:ListBucketMultipartUploads`, or set `cdc.multipartHold: false` together with
+  `cdc.allowMissedUploads: true`, which accepts losing such uploads.
+- `s3.source.position_invalid`: the saved position cannot be parsed (a corrupt or out-of-range value, a key or entry
+  list over its limit). The source never starts from a default in its place. Reset the pipeline's position, which
+  starts over with a snapshot (objects are delivered again).
+- `s3.source.store_unsupported`: the bucket is an S3 Express One Zone directory bucket (name ending `--x-s3`), or the
+  store rejects `ListObjectVersions` (`NotImplemented`, `MethodNotAllowed` or `InvalidRequest`). Change capture needs a
+  versions listing in key order; use a general purpose bucket on AWS S3 or MinIO, the stores the connector is tested
+  against.
+
 ### Record Keys
 
 The S3 object key uniquely identifies the objects in an Amazon S3 bucket, which
@@ -360,6 +376,12 @@ twice (at-least-once). A record without the value its partitioner needs
 (no collection, no `kafka.partition`, no `opencdc.createdAt`, a missing or
 null field) is never written under an empty partition: it fails with the
 error code `s3.destination.partition_value`.
+
+An invalid partitioner configuration is refused when the configuration is validated, with the error code
+`s3.destination.partitioner_config`; the error names the setting and the fix. Examples: a `partitioner.fields`,
+`partitioner.pathFormat` or `partitioner.duration` set for a partitioner that does not use it, `time` without
+`partitioner.pathFormat` or with a `partitioner.duration` under 1s, an unparsable `pathFormat`, and an unknown
+`partitioner`.
 
 Differences from Kafka Connect's `FieldPartitioner` that a reader of the
 layout can notice:
@@ -766,7 +788,7 @@ pipelines:
           # separator the data cannot contain, or use json or parquet.
           # Type: string
           # Required: no
-          format.bytearray.separator: "\n"
+          format.bytearray.separator: "\\n"
           # The directory layout under the prefix (<name> is the object name,
           # <UnixNano>-<writer id>-<counter>). "none" writes every batch to
           # <prefix>/<name>.<ext>, as earlier versions do. The others reproduce
