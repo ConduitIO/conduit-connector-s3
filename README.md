@@ -21,8 +21,9 @@ What the MinIO jobs prove about the refusals, rather than degrading:
   destinations writing the same prefix and checks no object is replaced. A store
   that rejects the header stops the destination with
   `s3.destination.conditional_writes_unsupported`. A store that accepts the
-  header and ignores it is not detected, so a store is listed here only after a
-  test like this one passes against it.
+  header and ignores it is refused at Open by a probe write
+  (`s3.destination.conditional_writes_ignored`, see "Writes and delivery"), and a
+  store is listed here only after a test like this one passes against it.
 - Versioning: a bucket without versioning is refused by the source
   (`TestMinIO_VersioningRefusedWithoutOptIn`), and a bucket whose versioning is
   suspended while the source runs stops it (`TestMinIO_VersioningSuspendedWhileRunning`).
@@ -766,7 +767,7 @@ pipelines:
           # separator the data cannot contain, or use json or parquet.
           # Type: string
           # Required: no
-          format.bytearray.separator: "\n"
+          format.bytearray.separator: "\\n"
           # The directory layout under the prefix (<name> is the object name,
           # <UnixNano>-<writer id>-<counter>). "none" writes every batch to
           # <prefix>/<name>.<ext>, as earlier versions do. The others reproduce
