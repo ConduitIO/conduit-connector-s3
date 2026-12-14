@@ -8,7 +8,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/credentials v1.21.8
 	github.com/aws/aws-sdk-go-v2/feature/ec2/imds v1.20.12
 	github.com/aws/aws-sdk-go-v2/service/s3 v1.118.1
-	github.com/aws/aws-sdk-go-v2/service/sts v1.55.0
+	github.com/aws/aws-sdk-go-v2/service/sts v1.56.1
 	github.com/aws/smithy-go v1.29.0
 	github.com/conduitio/conduit-commons v0.14.0
 	github.com/conduitio/conduit-connector-protocol v0.12.1
