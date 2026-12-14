@@ -347,6 +347,7 @@ func (w *CDCIterator) step(ctx context.Context, emit func(opencdc.Record) error)
 func (w *CDCIterator) stepObjects(ctx context.Context, emit func(Object) error) error {
 	// Invariant 6: versioning suspended mid-run changes delete and overwrite
 	// events, so a poll never starts on a bucket that no longer qualifies.
+	// guard: versioning-recheck tests=TestSource_VersioningSuspendedWhileRunning|TestCDC_VersioningRecheck pkgs=./source
 	if err := w.checkVersioning(ctx); err != nil {
 		return err
 	}

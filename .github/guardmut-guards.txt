@@ -1,0 +1,18 @@
+# Every `// guard:` marker in source and destination. tools/guardmut fails when
+# a name here has no marker (deleted or renamed) and when a marker is missing
+# here. The workflow also fails a PR that removes a line unless its body has
+# `guardmut-removed: <reason>`.
+# Sorted; one name per line.
+conditional-write-probe
+cursor-inside-object
+cursor-needs-reader
+last-record-carries-object-position
+multipart-hold-off-refused
+parquet-format-refused
+reader-decodes-whole-object-first
+reader-metadata-no-overwrite
+resume-object-gone-stops
+source-skips-probe-objects
+stale-upload-fails-closed
+unversioned-bucket-refused
+versioning-recheck

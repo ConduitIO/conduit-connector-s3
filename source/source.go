@@ -113,6 +113,9 @@ func (s *Source) Open(ctx context.Context, rp opencdc.Position) error {
 	if err := s.probeListings(ctx); err != nil {
 		return err
 	}
+	// Invariant 6: an unversioned bucket would report deletes never and
+	// overwrites as creates; Open refuses it (see checkVersioning).
+	// guard: unversioned-bucket-refused tests=TestOpen_Versioning
 	if err := s.checkVersioning(ctx); err != nil {
 		return err
 	}
@@ -287,7 +290,7 @@ func apiCode(err error) string {
 // closed. When it cannot tell whether the bucket is versioned, it also stops.
 // cdc.allowUnversionedBucket accepts the loss; the check still runs then, to
 // warn only when it applies, but its failure does not stop Open.
-// guard: unversioned-bucket-refused tests=TestOpen_Versioning
+// The guard is marked where Open calls it (unversioned-bucket-refused).
 func (s *Source) checkVersioning(ctx context.Context) error {
 	out, err := s.client.GetBucketVersioning(ctx, &s3.GetBucketVersioningInput{Bucket: aws.String(s.config.AWSBucket)})
 	if err != nil {
@@ -331,7 +334,8 @@ func (s *Source) checkVersioning(ctx context.Context) error {
 // pollingPeriod, plus any time the source is down, paused or in restart
 // backoff; a suspend and restore inside the snapshot is also unseen. The harm
 // is a null version replaced unseen and an overwrite labelled a create.
-// guard: versioning-recheck tests=TestSource_VersioningSuspendedWhileRunning|TestCDC_VersioningRecheck
+// The guard is marked where change capture runs the check before each poll
+// (versioning-recheck, source/iterator/cdc_iterator.go).
 func (s *Source) versioningRecheck() func(ctx context.Context) error {
 	if s.config.AllowUnversionedBucket {
 		return nil
