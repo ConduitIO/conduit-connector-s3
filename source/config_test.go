@@ -15,6 +15,7 @@
 package source
 
 import (
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -109,5 +110,24 @@ func TestConfig_Validate_CDCBounds(t *testing.T) {
 			is.True(err != nil)
 			is.True(strings.Contains(err.Error(), tc.want))
 		})
+	}
+}
+
+// Parquet is held back until its reader is built on a library whose decoded
+// values can be trusted: it is refused with a code, at configure time.
+func TestConfig_Validate_ParquetRefused(t *testing.T) {
+	is := is.New(t)
+	c := Config{LookbackPeriod: 5 * time.Minute, MaxEarlyObjects: 2048, MaxTrackedUploads: 256, MaxSettledBytesPerPoll: 1 << 26, MaxPendingUploadAge: 24 * time.Hour}
+	c.AWSAccessKeyID, c.AWSSecretAccessKey = "id", "secret"
+	for _, compression := range []string{"none", "gzip"} {
+		c.ReaderFormat, c.ReaderCompression = "parquet", compression
+		err := c.Validate(t.Context())
+		is.True(errors.Is(err, ErrConfigInvalid))
+		is.True(strings.Contains(err.Error(), "not supported yet"))
+		is.True(strings.Contains(err.Error(), ConfigKeyReaderFormat))
+	}
+	for _, f := range []string{"object", "jsonl", "cloudtrail"} {
+		c.ReaderFormat, c.ReaderCompression = f, "gzip"
+		is.NoErr(c.Validate(t.Context()))
 	}
 }

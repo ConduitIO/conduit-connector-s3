@@ -31,8 +31,6 @@ const (
 	// FormatCloudTrail emits one record per element of a CloudTrail log
 	// file's "Records" array.
 	FormatCloudTrail = "cloudtrail"
-	// FormatParquet emits one record per Parquet row, as a JSON object.
-	FormatParquet = "parquet"
 )
 
 // Compressions (reader.compression).
@@ -49,7 +47,6 @@ var (
 	ErrObjectFailed     = errors.New("s3.reader.object_failed")
 	ErrJSONLFailed      = errors.New("s3.reader.jsonl_failed")
 	ErrCloudTrailFailed = errors.New("s3.reader.cloudtrail_failed")
-	ErrParquetFailed    = errors.New("s3.reader.parquet_failed")
 	ErrGzipFailed       = errors.New("s3.reader.gzip_failed")
 )
 
@@ -63,17 +60,14 @@ type Config struct {
 // Validate rejects unknown values and combinations that cannot work.
 func (c Config) Validate() error {
 	switch c.Format {
-	case FormatObject, FormatJSONL, FormatCloudTrail, FormatParquet:
+	case FormatObject, FormatJSONL, FormatCloudTrail:
 	default:
-		return fmt.Errorf("unknown format %q; use one of %s, %s, %s, %s", c.Format, FormatObject, FormatJSONL, FormatCloudTrail, FormatParquet)
+		return fmt.Errorf("unknown format %q; use one of %s, %s, %s", c.Format, FormatObject, FormatJSONL, FormatCloudTrail)
 	}
 	switch c.Compression {
 	case CompressionNone, CompressionGzip:
 	default:
 		return fmt.Errorf("unknown compression %q; use %s or %s", c.Compression, CompressionNone, CompressionGzip)
-	}
-	if c.Format == FormatParquet && c.Compression == CompressionGzip {
-		return errors.New("parquet cannot be combined with gzip: Parquet pages carry their own compression; use compression none")
 	}
 	if c.MaxRecordBytes < 1 {
 		return fmt.Errorf("max record bytes must be positive, got %d", c.MaxRecordBytes)
@@ -124,7 +118,7 @@ type Decoder interface {
 }
 
 // Open returns a decoder over body. A failure to read the start of the
-// object (a bad gzip header, a Parquet footer that does not parse) is
+// object (a bad gzip header) is
 // reported by the first Next, as an *Error for record 0.
 func Open(cfg Config, body []byte) Decoder {
 	var gz *gzipStream
@@ -144,8 +138,6 @@ func Open(cfg Config, body []byte) Decoder {
 		return newJSONL(r, limit)
 	case FormatCloudTrail:
 		return newCloudTrail(r, limit)
-	case FormatParquet:
-		return newParquet(body, limit)
 	default:
 		return &objectDecoder{r: r, limit: limit}
 	}

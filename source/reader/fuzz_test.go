@@ -49,7 +49,7 @@ func checkDecoder(t *testing.T, c Config, body []byte, validJSON bool) {
 			t.Fatalf("error is not a *reader.Error: %T %v", err, err)
 		}
 		switch re.Code {
-		case ErrObjectFailed, ErrJSONLFailed, ErrCloudTrailFailed, ErrParquetFailed, ErrGzipFailed:
+		case ErrObjectFailed, ErrJSONLFailed, ErrCloudTrailFailed, ErrGzipFailed:
 		default:
 			t.Fatalf("unknown code %v", re.Code)
 		}
@@ -105,16 +105,6 @@ func FuzzCloudTrail(f *testing.F) {
 	f.Add(gz(f, []byte(trail)), true)
 	f.Fuzz(func(t *testing.T, body []byte, gzipped bool) {
 		checkDecoder(t, fuzzCfg(FormatCloudTrail, gzipped), body, true)
-	})
-}
-
-func FuzzParquet(f *testing.F) {
-	s := "x"
-	f.Add(parquetFile(f, []pqRow{{Name: "a", Opt: &s, Tags: []string{"t"}, Attrs: map[string]int32{"k": 1}}, {Name: "b"}}))
-	f.Add(parquetFile(f, nil))
-	f.Add([]byte("PAR1PAR1"))
-	f.Fuzz(func(t *testing.T, body []byte) {
-		checkDecoder(t, fuzzCfg(FormatParquet, false), body, true)
 	})
 }
 

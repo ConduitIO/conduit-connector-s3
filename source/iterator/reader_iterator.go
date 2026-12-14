@@ -65,7 +65,7 @@ type objectSource interface {
 }
 
 // ReaderIterator splits each object the inner iterator delivers into records
-// with a reader (jsonl, cloudtrail, parquet, gzip), and resumes inside an
+// with a reader (jsonl, cloudtrail, gzip), and resumes inside an
 // object.
 //
 // Positions: every record of an object but the last carries a v3 position

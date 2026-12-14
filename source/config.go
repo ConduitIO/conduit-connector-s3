@@ -16,6 +16,7 @@ package source
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -132,14 +133,14 @@ type Config struct {
 	// How an object is split into records. object (the default) emits the
 	// whole object as one record, as before. jsonl emits one record per
 	// line holding a JSON value. cloudtrail emits one record per element of
-	// a CloudTrail log file's Records array. parquet emits one record per
-	// row, as a JSON object. An object that does not decode to its end stops
-	// the source with the error code s3.reader.<format>_failed, naming the
-	// record index and the byte offset; none of its records are emitted.
+	// a CloudTrail log file's Records array. parquet is not supported yet and
+	// is refused with the error code s3.source.config_invalid. An object that
+	// does not decode to its end stops the source with the error code
+	// s3.reader.<format>_failed, naming the record index and the byte offset;
+	// none of its records are emitted.
 	ReaderFormat string `json:"reader.format" default:"object" validate:"inclusion=object|jsonl|cloudtrail|parquet"`
 	// Decompression applied to an object before reader.format: none (the
-	// default) or gzip. gzip works with object, jsonl and cloudtrail, not
-	// with parquet. A corrupt or truncated gzip stream stops the source with
+	// default) or gzip. gzip works with object, jsonl and cloudtrail. A corrupt or truncated gzip stream stops the source with
 	// the error code s3.reader.gzip_failed.
 	ReaderCompression string `json:"reader.compression" default:"none" validate:"inclusion=none|gzip"`
 	// The largest record a reader emits, in bytes (with reader.format object
@@ -148,6 +149,14 @@ type Config struct {
 	// input a reader buffers. 0 is the default.
 	ReaderMaxRecordBytes int `json:"reader.maxRecordBytes" default:"67108864"`
 }
+
+// ErrConfigInvalid is the stable error code of a source configuration that
+// passes the parameter specification but cannot be used.
+var ErrConfigInvalid = errors.New("s3.source.config_invalid")
+
+// readerFormatParquet is accepted by the parameter specification so that it
+// is refused with ErrConfigInvalid and a reason, not a generic error.
+const readerFormatParquet = "parquet"
 
 // ReaderConfig returns the reader settings. Unset values (a Config built in
 // code rather than parsed with the specification's defaults) are the
@@ -192,6 +201,14 @@ func (c *Config) Validate(ctx context.Context) error {
 	if c.MaxPendingUploadAge < c.LookbackPeriod {
 		return fmt.Errorf("%s: %v is below %s (%v); an upload younger than the lookback must always be tracked, so raise %s",
 			ConfigKeyMaxPendingUploadAge, c.MaxPendingUploadAge, ConfigKeyLookbackPeriod, c.LookbackPeriod, ConfigKeyMaxPendingUploadAge)
+	}
+	// Invariant 6: the Parquet reader is held back until it is built on a
+	// library whose decoded values can be trusted; refuse it with a code
+	// rather than read Parquet that could change silently.
+	// guard: parquet-format-refused tests=TestConfig_Validate_ParquetRefused
+	if c.ReaderFormat == readerFormatParquet {
+		return fmt.Errorf("%w: %s: parquet is not supported yet (a reader on apache/arrow-go is planned); use object, jsonl or cloudtrail",
+			ErrConfigInvalid, ConfigKeyReaderFormat)
 	}
 	if err := c.ReaderConfig().Validate(); err != nil {
 		return fmt.Errorf("%s, %s, %s: %w", ConfigKeyReaderFormat, ConfigKeyReaderCompression, ConfigKeyReaderMaxRecordBytes, err)

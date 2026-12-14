@@ -17,19 +17,12 @@ package reader
 import (
 	"bytes"
 	"compress/gzip"
-	"context"
-	"encoding/binary"
 	"errors"
 	"io"
-	"math"
-	"math/big"
 	"strings"
 	"testing"
 
-	"github.com/apache/thrift/lib/go/thrift"
 	"github.com/matryer/is"
-	"github.com/xitongsys/parquet-go/parquet"
-	"github.com/xitongsys/parquet-go/writer"
 )
 
 func cfg(format, compression string) Config {
@@ -92,8 +85,7 @@ func TestConfig_Validate(t *testing.T) {
 		{cfg(FormatObject, CompressionGzip), true},
 		{cfg(FormatJSONL, CompressionGzip), true},
 		{cfg(FormatCloudTrail, CompressionGzip), true},
-		{cfg(FormatParquet, CompressionNone), true},
-		{cfg(FormatParquet, CompressionGzip), false},
+		{cfg("parquet", CompressionNone), false},
 		{cfg("csv", CompressionNone), false},
 		{cfg(FormatJSONL, "zstd"), false},
 		{Config{Format: FormatJSONL, Compression: CompressionNone}, false},
@@ -294,167 +286,4 @@ func TestCloudTrail_Failures(t *testing.T) {
 		is.Equal(re.Index, 1)
 		is.True(strings.Contains(re.Reason, "maxRecordBytes"))
 	})
-}
-
-type pqRow struct {
-	Name  string           `parquet:"name=name, type=BYTE_ARRAY, convertedtype=UTF8"`
-	Age   int32            `parquet:"name=age, type=INT32"`
-	Big   int64            `parquet:"name=big, type=INT64, convertedtype=UINT_64"`
-	Score float64          `parquet:"name=score, type=DOUBLE"`
-	Opt   *string          `parquet:"name=opt, type=BYTE_ARRAY, convertedtype=UTF8, repetitiontype=OPTIONAL"`
-	Bin   string           `parquet:"name=bin, type=BYTE_ARRAY"`
-	Dec   int32            `parquet:"name=dec, type=INT32, convertedtype=DECIMAL, scale=2, precision=9"`
-	Tags  []string         `parquet:"name=tags, type=LIST, valuetype=BYTE_ARRAY, valueconvertedtype=UTF8"`
-	Attrs map[string]int32 `parquet:"name=attrs, type=MAP, convertedtype=MAP, keytype=BYTE_ARRAY, keyconvertedtype=UTF8, valuetype=INT32"`
-	Flag  bool             `parquet:"name=flag, type=BOOLEAN"`
-}
-
-func parquetFile(t testing.TB, rows []pqRow) []byte {
-	t.Helper()
-	var buf bytes.Buffer
-	pw, err := writer.NewParquetWriterFromWriter(&buf, new(pqRow), 1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	pw.RowGroupSize = 1 << 10 // several row groups for larger inputs
-	pw.CompressionType = parquet.CompressionCodec_SNAPPY
-	for i := range rows {
-		if err := pw.Write(rows[i]); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := pw.WriteStop(); err != nil {
-		t.Fatal(err)
-	}
-	return buf.Bytes()
-}
-
-func TestParquet(t *testing.T) {
-	is := is.New(t)
-	s := "here"
-	rows := []pqRow{
-		{Name: "a", Age: -1, Big: -1, Score: 1.5, Opt: &s, Bin: "\x00\x01\xff", Dec: -123, Tags: []string{"x", "y"}, Attrs: map[string]int32{"k": 1, "b": 2}, Flag: true},
-		{Name: "b", Score: math.NaN(), Dec: 5},
-		{Name: "c", Score: math.Inf(-1)},
-	}
-	got, err := all(t, cfg(FormatParquet, CompressionNone), parquetFile(t, rows))
-	is.NoErr(err)
-	is.Equal(got, []string{
-		`{"name":"a","age":-1,"big":18446744073709551615,"score":1.5,"opt":"here","bin":"AAH/","dec":"-1.23","tags":["x","y"],"attrs":{"b":2,"k":1},"flag":true}`,
-		`{"name":"b","age":0,"big":0,"score":"NaN","opt":null,"bin":"","dec":"0.05","tags":[],"attrs":{},"flag":false}`,
-		`{"name":"c","age":0,"big":0,"score":"-Infinity","opt":null,"bin":"","dec":"0.00","tags":[],"attrs":{},"flag":false}`,
-	})
-}
-
-func TestParquet_ManyRowsAcrossGroups(t *testing.T) {
-	is := is.New(t)
-	rows := make([]pqRow, 1000)
-	for i := range rows {
-		rows[i] = pqRow{Name: strings.Repeat("n", i%7), Age: int32(i)}
-	}
-	n, err := Count(cfg(FormatParquet, CompressionNone), parquetFile(t, rows))
-	is.NoErr(err)
-	is.Equal(n, 1000)
-}
-
-func TestParquet_Failures(t *testing.T) {
-	file := parquetFile(t, []pqRow{{Name: "a"}, {Name: "b"}})
-	for _, tc := range []struct {
-		name string
-		body []byte
-	}{
-		{"not parquet", []byte("this is not a parquet file at all")},
-		{"empty", nil},
-		{"truncated footer", file[:len(file)-3]},
-		{"truncated data", append([]byte("PAR1"), file[len(file)/2:]...)},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			is := is.New(t)
-			_, err := all(t, cfg(FormatParquet, CompressionNone), tc.body)
-			is.True(errors.Is(err, ErrParquetFailed))
-			_ = readerErr(t, err)
-		})
-	}
-	t.Run("invalid UTF-8 in a text column fails", func(t *testing.T) {
-		is := is.New(t)
-		_, err := all(t, cfg(FormatParquet, CompressionNone), parquetFile(t, []pqRow{{Name: "ok"}, {Name: "bad\xff"}}))
-		re := readerErr(t, err)
-		is.True(errors.Is(err, ErrParquetFailed))
-		is.Equal(re.Index, 1)
-	})
-}
-
-func TestDecimalString(t *testing.T) {
-	is := is.New(t)
-	for _, tc := range []struct {
-		v     string
-		scale int32
-		want  string
-	}{
-		{"0", 0, "0"}, {"5", 2, "0.05"}, {"-5", 2, "-0.05"}, {"12345", 2, "123.45"}, {"-12345", 3, "-12.345"}, {"100", 0, "100"},
-	} {
-		n, _ := new(big.Int).SetString(tc.v, 10)
-		is.Equal(decimalString(n, tc.scale), tc.want)
-	}
-}
-
-// rewriteFooter re-encodes a Parquet file's footer after edit changed it.
-func rewriteFooter(t *testing.T, file []byte, edit func(md *parquet.FileMetaData)) []byte {
-	t.Helper()
-	n := len(file)
-	footerLen := int(binary.LittleEndian.Uint32(file[n-8 : n-4]))
-	footerAt := n - 8 - footerLen
-	md := parquet.NewFileMetaData()
-	if _, err := readThrift(file[footerAt:n-8], md.Read); err != nil {
-		t.Fatal(err)
-	}
-	edit(md)
-	buf := thrift.NewTMemoryBuffer()
-	if err := md.Write(context.Background(), thrift.NewTCompactProtocolConf(buf, &thrift.TConfiguration{})); err != nil {
-		t.Fatal(err)
-	}
-	out := append([]byte(nil), file[:footerAt]...)
-	out = append(out, buf.Bytes()...)
-	out = binary.LittleEndian.AppendUint32(out, uint32(buf.Len()))
-	return append(out, parquetMagic...)
-}
-
-// A column chunk whose pages hold fewer values than its metadata says is
-// what the Parquet library pads with nulls. The reader must fail the object
-// instead (invariant 6).
-func TestParquet_ShortColumnChunkFails(t *testing.T) {
-	is := is.New(t)
-	file := parquetFile(t, []pqRow{{Name: "a", Age: 1}, {Name: "b", Age: 2}})
-	got, err := all(t, cfg(FormatParquet, CompressionNone), file)
-	is.NoErr(err)
-	is.Equal(len(got), 2)
-
-	short := rewriteFooter(t, file, func(md *parquet.FileMetaData) {
-		md.NumRows++
-		md.RowGroups[0].NumRows++
-		for _, cc := range md.RowGroups[0].Columns {
-			cc.MetaData.NumValues++
-		}
-	})
-	got, err = all(t, cfg(FormatParquet, CompressionNone), short)
-	is.True(errors.Is(err, ErrParquetFailed))
-	is.Equal(len(got), 0) // nothing, not two records and a null-padded third
-}
-
-// Sizes in the footer are checked before the library allocates by them.
-func TestParquet_HugeDeclaredSizesFail(t *testing.T) {
-	is := is.New(t)
-	file := parquetFile(t, []pqRow{{Name: "a"}})
-	for _, edit := range []func(md *parquet.FileMetaData){
-		func(md *parquet.FileMetaData) { md.RowGroups[0].Columns[0].MetaData.TotalCompressedSize = 1 << 40 },
-		func(md *parquet.FileMetaData) { md.RowGroups[0].Columns[0].MetaData.DataPageOffset = 1 << 40 },
-		func(md *parquet.FileMetaData) { md.RowGroups[0].Columns[0].MetaData.NumValues = -1 },
-		func(md *parquet.FileMetaData) { md.Schema[0].NumChildren = thrift.Int32Ptr(1000) },
-		func(md *parquet.FileMetaData) {
-			md.RowGroups[0].Columns[0].MetaData.Codec = parquet.CompressionCodec_BROTLI
-		},
-	} {
-		_, err := all(t, cfg(FormatParquet, CompressionNone), rewriteFooter(t, file, edit))
-		is.True(errors.Is(err, ErrParquetFailed))
-	}
 }
