@@ -207,18 +207,18 @@ func (r *ReaderIterator) Next(ctx context.Context) (opencdc.Record, error) {
 func (r *ReaderIterator) begin(o Object, body []byte, from uint64) error {
 	// Invariant 6: the keys the reader adds never replace the object's own
 	// metadata (S3 user metadata is copied into the record as is).
-	// guard: reader-metadata-no-overwrite tests=TestReader_MetadataConflictStops
 	for _, k := range []string{MetadataS3Key, MetadataReaderIndex, MetadataReaderRecords} {
+		// guard: reader-metadata-no-overwrite tests=TestReader_MetadataConflictStops
 		if _, ok := o.Record.Metadata[k]; ok {
 			return fmt.Errorf("%w: the object with key hash %s has user metadata named %q, which the reader sets on every record it splits; rename that metadata or use reader.format object",
 				ErrMetadataConflict, logsafe.KeyHash([]byte(o.Key)), k)
 		}
 	}
 	n, err := reader.Count(r.cfg, body)
+	// Invariant 6: an object a reader cannot decode to its end is never
+	// emitted in part; the source stops with the reader's code.
+	// guard: reader-decodes-whole-object-first tests=TestReader_PartialFailureEmitsNothing
 	if err != nil {
-		// Invariant 6: an object a reader cannot decode to its end is never
-		// emitted in part; the source stops with the reader's code.
-		// guard: reader-decodes-whole-object-first tests=TestReader_PartialFailureEmitsNothing
 		var re *reader.Error
 		if errors.As(err, &re) {
 			r.log.Error().Str("code", re.Code.Error()).Str("key_hash", logsafe.KeyHash([]byte(o.Key))).Str("version_id", o.VersionID).
@@ -259,8 +259,8 @@ func (r *ReaderIterator) emit() (opencdc.Record, error) {
 	// Invariant 2: only the object's last record carries the object's own
 	// position, so the inner iterator moves past the object only when all of
 	// its records are acked. The others carry a cursor inside the object.
-	// guard: last-record-carries-object-position tests=TestReader_PositionsResumeInsideObject
 	pos := base.Position
+	// guard: last-record-carries-object-position tests=TestReader_PositionsResumeInsideObject
 	if i < cur.total-1 {
 		op, err := cursorOp(base.Operation)
 		if err != nil {
@@ -345,8 +345,8 @@ func (r *ReaderIterator) fetchCursorObject(ctx context.Context, c position.Objec
 	out, err := r.client.GetObject(ctx, in)
 	// Invariant 2: the rest of an object that can no longer be read is never
 	// skipped; the source stops with a code that names the fix.
-	// guard: resume-object-gone-stops tests=TestReader_ResumeObjectGoneStops
 	if err != nil {
+		// guard: resume-object-gone-stops tests=TestReader_ResumeObjectGoneStops
 		if isGone(err) {
 			return Object{}, nil, fmt.Errorf("%w: the pipeline stopped inside the object with key hash %s (version id %q), and that version is now deleted or overwritten, so its remaining records cannot be read; "+
 				"restore that version, or reset the pipeline's position (objects are delivered again)", ErrObjectChanged, logsafe.KeyHash([]byte(c.Key)), c.VersionID)
