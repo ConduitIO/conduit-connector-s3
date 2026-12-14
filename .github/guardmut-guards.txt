@@ -4,7 +4,14 @@
 # `guardmut-removed: <reason>`.
 # Sorted; one name per line.
 conditional-write-probe
+cursor-inside-object
+cursor-needs-reader
+last-record-carries-object-position
 multipart-hold-off-refused
+parquet-format-refused
+reader-decodes-whole-object-first
+reader-metadata-no-overwrite
+resume-object-gone-stops
 source-skips-probe-objects
 stale-upload-fails-closed
 unversioned-bucket-refused
