@@ -21,6 +21,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"math"
 
 	"github.com/apache/thrift/lib/go/thrift"
 	"github.com/golang/snappy"
@@ -100,7 +101,7 @@ func readThrift(b []byte, read func(context.Context, thrift.TProtocol) error) (n
 		}
 	}()
 	buf := bytes.NewBuffer(b)
-	proto := thrift.NewTCompactProtocolConf(&thrift.TMemoryBuffer{Buffer: buf}, &thrift.TConfiguration{MaxMessageSize: int32(min(len(b), 1<<30))})
+	proto := thrift.NewTCompactProtocolConf(&thrift.TMemoryBuffer{Buffer: buf}, &thrift.TConfiguration{MaxMessageSize: capInt32(len(b))})
 	err = read(context.Background(), proto)
 	return len(b) - buf.Len(), err
 }
@@ -276,4 +277,12 @@ func checkDecompressed(page []byte, codec parquet.CompressionCodec, want int64) 
 		return "a page decompresses to another size than its header says"
 	}
 	return ""
+}
+
+// capInt32 returns n, or math.MaxInt32 when n does not fit.
+func capInt32(n int) int32 {
+	if n > math.MaxInt32 {
+		return math.MaxInt32
+	}
+	return int32(n) //nolint:gosec // n <= math.MaxInt32 just above
 }
