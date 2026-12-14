@@ -215,10 +215,81 @@ These stop the source at `Open`, with the code in the error:
   versions listing in key order; use a general purpose bucket on AWS S3 or MinIO, the stores the connector is tested
   against.
 
+### Splitting objects into records (readers)
+
+By default every object is one record, as it always was. `reader.format` splits an object into records instead, and
+`reader.compression: gzip` decompresses it first:
+
+| `reader.format` | One record per | Payload |
+| --- | --- | --- |
+| `object` (default) | object | the object's bytes (decompressed with `gzip`) |
+| `jsonl` | line holding a JSON value (`\n` or `\r\n`; lines of only spaces and tabs are not records) | the line, byte for byte |
+| `cloudtrail` | element of a CloudTrail log file's top-level `Records` array | the element, byte for byte |
+| `parquet` | row | the row as a JSON object, columns in schema order |
+
+`gzip` works with `object`, `jsonl` and `cloudtrail` (CloudTrail writes `.json.gz`), not with `parquet`, whose pages
+carry their own compression (UNCOMPRESSED, SNAPPY, GZIP and ZSTD are read). Concatenated gzip members are one stream.
+
+Parquet values are written so that nothing changes silently: integers and booleans as JSON numbers and booleans
+(`UINT_*` columns unsigned), floats as numbers with `NaN`, `Infinity` and `-Infinity` as strings, `DECIMAL` as an exact
+decimal string, `UTF8`/`ENUM`/`JSON` columns as strings (a value that is not valid UTF-8 fails the object), other
+binary values and `INT96` as base64 strings, dates, times and timestamps as their stored integer, absent optional
+values as `null`, lists as arrays and maps as objects with their keys as strings, sorted.
+
+A split record's key is `<object key>#<index>`, so records of one object do not collapse on a destination that upserts
+by key. Its metadata adds `s3.key` (the object key), `s3.reader.index` (from 0) and `s3.reader.records` (the number of
+records in the object), next to the object's own metadata. Snapshot records stay `snapshot`; in change capture every
+record of a new object is a `create` and every record of an overwritten one an `update`. A delete is one `delete`
+record with the object key, whatever the reader.
+
+**Positions and resume.** Every record of an object except the last carries a position inside the object: the
+object's key, version id and ETag, the record's index, and the position of the object as a whole. The last record
+carries the object's position exactly as the default reader would. So the source moves past an object only once its
+last record is acknowledged, and after a restart it reads the same object version again (by version id, or by ETag in
+an unversioned bucket) and continues after the last acknowledged record, then goes on with the next object. Resuming
+never skips a record and, for records acknowledged before the restart, never delivers them again.
+
+An object is decoded to its end before its first record is emitted. An object that does not decode (a line that is
+not JSON, a truncated gzip stream, a CloudTrail file of another shape, a corrupt Parquet file, a record larger than
+`reader.maxRecordBytes`) stops the source with `s3.reader.<format>_failed` (`jsonl`, `cloudtrail`, `parquet`,
+`gzip` or `object`), naming the record index, the byte offset where decoding stopped (in the decompressed stream with
+`gzip`, plus the offset in the stored object) and the object by key hash and version id. None of the object's records
+are emitted, and none of a partial object is ever passed on as complete. The source does not skip the object: Conduit
+has no source-side dead-letter queue yet, so the object can only go to a DLQ once the engine supports one. Fix or
+remove the object (a `prefix` that leaves it out, or delete it) and restart the pipeline.
+
+Other errors while reading:
+
+- `s3.reader.object_changed`: the pipeline stopped inside an object, and on restart that object version is deleted or
+  (in an unversioned bucket) overwritten, so its remaining records cannot be read. The source stops instead of skipping
+  them. Restore the version, or reset the pipeline's position (objects are delivered again).
+- `s3.reader.cursor_out_of_range`: the saved position names a record past the end of its object. Reset the pipeline's
+  position.
+- `s3.reader.metadata_conflict`: the object has S3 user metadata named `s3.key`, `s3.reader.index` or
+  `s3.reader.records`, which the reader sets on every record it splits. The source stops instead of overwriting it.
+  Rename that metadata, or use `reader.format: object`.
+
+Changing `reader.format` or `reader.compression` while the pipeline is inside an object delivers that whole object
+again with the new reader (the warning `s3.reader.changed_mid_object`); later objects use the new reader. An object
+with no records (an empty JSON-lines file, an empty `Records` array) produces no record.
+
+Memory: an object is held in memory while its records are emitted, as before. Every record of an object carries the
+position of the object, so a position costs per record what it costs per object with the default reader (up to
+about 80 + key length + 20 x `cdc.maxEarlyObjects` bytes), and a reader puts many more records in flight: Conduit
+holds the positions of all records in flight until they are acknowledged. On a bucket where the early set is large
+and objects hold many records, lower `cdc.maxEarlyObjects` to bound that. A reader buffers at most about
+`reader.maxRecordBytes` of decompressed input beyond the record it returns; Parquet pages larger than that
+uncompressed fail the object.
+
+Rollback: a position inside an object has a new format (v3). An older connector refuses it at `Open` with
+`s3.source.position_invalid` instead of skipping the rest of the object; positions of an object's last record, and
+every position of the default reader, keep the format older connectors read.
+
 ### Record Keys
 
 The S3 object key uniquely identifies the objects in an Amazon S3 bucket, which
-is why a record key is the key read from the S3 bucket.
+is why a record key is the key read from the S3 bucket. With a reader that splits
+objects, the key is `<object key>#<index>` (see above).
 
 ## Destination
 
@@ -610,6 +681,31 @@ pipelines:
           # Type: string
           # Required: no
           prefix: ""
+          # Decompression applied to an object before reader.format: none (the
+          # default) or gzip. gzip works with object, jsonl and cloudtrail, not
+          # with parquet. A corrupt or truncated gzip stream stops the source
+          # with the error code s3.reader.gzip_failed.
+          # Type: string
+          # Required: no
+          reader.compression: "none"
+          # How an object is split into records. object (the default) emits the
+          # whole object as one record, as before. jsonl emits one record per
+          # line holding a JSON value. cloudtrail emits one record per element
+          # of a CloudTrail log file's Records array. parquet emits one record
+          # per row, as a JSON object. An object that does not decode to its end
+          # stops the source with the error code s3.reader.<format>_failed,
+          # naming the record index and the byte offset; none of its records are
+          # emitted.
+          # Type: string
+          # Required: no
+          reader.format: "object"
+          # The largest record a reader emits, in bytes (with reader.format
+          # object and gzip, the largest decompressed object). A larger record
+          # stops the source with s3.reader.<format>_failed. It also bounds the
+          # decompressed input a reader buffers. 0 is the default.
+          # Type: int
+          # Required: no
+          reader.maxRecordBytes: "67108864"
           # Maximum delay before an incomplete batch is read from the source. 0
           # returns what is already queued without waiting.
           # Type: duration
@@ -789,7 +885,7 @@ pipelines:
           # separator the data cannot contain, or use json or parquet.
           # Type: string
           # Required: no
-          format.bytearray.separator: "\n"
+          format.bytearray.separator: "\\n"
           # The directory layout under the prefix (<name> is the object name,
           # <UnixNano>-<writer id>-<counter>). "none" writes every batch to
           # <prefix>/<name>.<ext>, as earlier versions do. The others reproduce

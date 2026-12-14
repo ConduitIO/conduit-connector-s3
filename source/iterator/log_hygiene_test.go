@@ -75,7 +75,7 @@ func TestCDC_GoneVersionLogDoesNotContainObjectKey(t *testing.T) {
 
 	ok, err := w.deliver(context.Background(),
 		candidate{key: secretKey, versionID: "v-opaque-1", operation: opencdc.OperationCreate},
-		func(opencdc.Record) error { return nil }, func() {})
+		func(Object) error { return nil }, func() {})
 	is.NoErr(err)
 	is.True(!ok)
 
@@ -121,7 +121,7 @@ func TestCDC_FetchErrorDoesNotContainObjectKey(t *testing.T) {
 
 	_, err := w.deliver(context.Background(),
 		candidate{key: secretKey, versionID: "v1", operation: opencdc.OperationCreate},
-		func(opencdc.Record) error { return nil }, func() {})
+		func(Object) error { return nil }, func() {})
 	is.True(err != nil)
 	is.True(strings.Contains(err.Error(), "could not fetch S3 object (key hash "))
 	is.True(!strings.Contains(err.Error(), "SECRET"))
