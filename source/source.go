@@ -117,7 +117,14 @@ func (s *Source) Open(ctx context.Context, rp opencdc.Position) error {
 		return err
 	}
 
-	s.iterator, err = iterator.NewCombinedIterator(ctx, iterator.CombinedConfig{
+	// A position inside an object (v3) holds the object's own position; the
+	// inner iterator resumes from that, and the reader delivers the rest of
+	// the object first.
+	cursor, innerPos, err := iterator.SplitPosition(rp)
+	if err != nil {
+		return err
+	}
+	combined, err := iterator.NewCombinedIterator(ctx, iterator.CombinedConfig{
 		Bucket:                 s.config.AWSBucket,
 		Prefix:                 s.config.Prefix,
 		PollingPeriod:          s.config.PollingPeriod,
@@ -129,11 +136,19 @@ func (s *Source) Open(ctx context.Context, rp opencdc.Position) error {
 		CheckVersioning:        s.versioningRecheck(),
 		MaxEarlyObjects:        s.config.MaxEarlyObjects,
 		MaxSettledBytesPerPoll: int64(s.config.MaxSettledBytesPerPoll),
-	}, s.client, rp)
+	}, s.client, innerPos)
 	if err != nil {
 		// The iterator lists the bucket at creation, so this can carry AWS
 		// identity details (AccessDenied with the assumed-role ARN).
 		return fmt.Errorf("couldn't create a combined iterator: %w", s.auth.Scrub(ctx, err))
+	}
+	s.iterator = combined
+	// The default reader passes objects through untouched, so a pipeline
+	// that does not set reader.* reads exactly as before. A cursor is
+	// resolved whatever the reader: the records after it are not delivered
+	// yet.
+	if rcfg := s.config.ReaderConfig(); !rcfg.PassThrough() || cursor != nil {
+		s.iterator = iterator.NewReaderIterator(rcfg, s.config.AWSBucket, s.client, combined, cursor, sdk.Logger(ctx))
 	}
 	return nil
 }

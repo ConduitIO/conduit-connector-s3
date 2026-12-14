@@ -130,7 +130,7 @@ type CDCIterator struct {
 	// lowers S below any old upload that cannot be tracked (design "Upgrade").
 	upgradeFloor bool
 
-	buffer chan opencdc.Record
+	buffer chan Object
 	ticker *time.Ticker
 	tomb   *tomb.Tomb
 
@@ -181,7 +181,7 @@ func newCDCIterator(cfg CDCConfig, client *s3.Client, state position.CDCV2, log 
 		pending:    map[trackedID]struct{}{},
 		base:       baselines{},
 		listed:     map[trackedID]struct{}{},
-		buffer:     make(chan opencdc.Record, 1),
+		buffer:     make(chan Object, 1),
 		tomb:       &tomb.Tomb{},
 	}
 	for _, e := range state.Early {
@@ -196,9 +196,9 @@ func (w *CDCIterator) start() {
 	w.ticker = time.NewTicker(w.cfg.PollingPeriod)
 	w.tomb.Go(func() error {
 		defer close(w.buffer)
-		emit := func(r opencdc.Record) error {
+		emit := func(o Object) error {
 			select {
-			case w.buffer <- r:
+			case w.buffer <- o:
 				return nil
 			case <-w.tomb.Dying():
 				return w.tomb.Err()
@@ -209,7 +209,7 @@ func (w *CDCIterator) start() {
 			case <-w.tomb.Dying():
 				return w.tomb.Err()
 			case <-w.ticker.C:
-				if err := w.step(w.tomb.Context(nil), emit); err != nil { //nolint:staticcheck // SA1012 tomb expects nil
+				if err := w.stepObjects(w.tomb.Context(nil), emit); err != nil { //nolint:staticcheck // SA1012 tomb expects nil
 					return err
 				}
 			}
@@ -225,17 +225,24 @@ func (w *CDCIterator) HasNext(_ context.Context) bool {
 
 // Next returns the next record, or the error the iterator stopped with.
 func (w *CDCIterator) Next(ctx context.Context) (opencdc.Record, error) {
+	o, err := w.NextObject(ctx)
+	return o.Record, err
+}
+
+// NextObject is Next with the identity of the object version the record was
+// read from.
+func (w *CDCIterator) NextObject(ctx context.Context) (Object, error) {
 	select {
-	case r, ok := <-w.buffer:
+	case o, ok := <-w.buffer:
 		if !ok {
 			<-w.tomb.Dead()
-			return opencdc.Record{}, w.tomb.Err()
+			return Object{}, w.tomb.Err()
 		}
-		return r, nil
+		return o, nil
 	case <-w.tomb.Dead():
-		return opencdc.Record{}, w.tomb.Err()
+		return Object{}, w.tomb.Err()
 	case <-ctx.Done():
-		return opencdc.Record{}, ctx.Err()
+		return Object{}, ctx.Err()
 	}
 }
 
@@ -333,6 +340,11 @@ type pollPlan struct {
 // record, so every record's position is exact for itself. A failure returns
 // before anything is emitted for the failed listing.
 func (w *CDCIterator) step(ctx context.Context, emit func(opencdc.Record) error) error {
+	return w.stepObjects(ctx, func(o Object) error { return emit(o.Record) })
+}
+
+// stepObjects is step, emitting each record with its object's identity.
+func (w *CDCIterator) stepObjects(ctx context.Context, emit func(Object) error) error {
 	// Invariant 6: versioning suspended mid-run changes delete and overwrite
 	// events, so a poll never starts on a bucket that no longer qualifies.
 	if err := w.checkVersioning(ctx); err != nil {
@@ -425,7 +437,7 @@ func (w *CDCIterator) warnEarlyWindowFull(waiting int) {
 // deliver fetches c, moves the state with apply, encodes the position and
 // emits the record. A version that changed or disappeared after the listing is
 // skipped without touching the state (its successor is a later candidate).
-func (w *CDCIterator) deliver(ctx context.Context, c candidate, emit func(opencdc.Record) error, apply func()) (bool, error) {
+func (w *CDCIterator) deliver(ctx context.Context, c candidate, emit func(Object) error, apply func()) (bool, error) {
 	var body []byte
 	var meta opencdc.Metadata
 	if c.operation != opencdc.OperationDelete {
@@ -466,7 +478,7 @@ func (w *CDCIterator) deliver(ctx context.Context, c candidate, emit func(opencd
 	default:
 		rec = sdk.Util.Source.NewRecordDelete(pos, meta, key, nil)
 	}
-	return true, emit(rec)
+	return true, emit(Object{Record: rec, Key: c.key, VersionID: c.versionID, ETag: c.etag, Modified: c.modified})
 }
 
 var errVersionChanged = errors.New("the object was overwritten after it was listed")

@@ -17,6 +17,7 @@ package iterator
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -31,6 +32,18 @@ const (
 	MetadataS3HeaderPrefix = "s3.header."
 	MetadataContentType    = "contentType"
 )
+
+// Object is one record of an iterator together with the identity of the
+// object version it was read from. A reader that splits the object into
+// several records needs the identity to read the same version again when it
+// resumes inside it. For a delete only Key is meaningful.
+type Object struct {
+	Record    opencdc.Record
+	Key       string
+	VersionID string
+	ETag      string
+	Modified  time.Time
+}
 
 // CombinedConfig configures a CombinedIterator.
 type CombinedConfig struct {
@@ -72,6 +85,14 @@ func NewCombinedIterator(ctx context.Context, cfg CombinedConfig, client *s3.Cli
 	parsed, err := position.Parse(rp)
 	if err != nil {
 		return nil, err
+	}
+	// Invariant 2: a position inside an object means the rest of that object
+	// is not delivered yet. Starting from the object's own position here
+	// would skip it, so the iterator refuses; the source resolves the cursor
+	// (ReaderIterator) and passes only the object's position.
+	// guard: cursor-needs-reader tests=TestCombined_RefusesObjectCursor
+	if parsed.Cursor != nil {
+		return nil, fmt.Errorf("%w: the position is inside an object and needs the reader to resume", position.ErrInvalid)
 	}
 	switch {
 	case parsed.V2 != nil && parsed.V2.Snapshot != nil:
@@ -135,23 +156,30 @@ func (c *CombinedIterator) HasNext(ctx context.Context) bool {
 }
 
 func (c *CombinedIterator) Next(ctx context.Context) (opencdc.Record, error) {
+	o, err := c.NextObject(ctx)
+	return o.Record, err
+}
+
+// NextObject is Next with the identity of the object version the record was
+// read from.
+func (c *CombinedIterator) NextObject(ctx context.Context) (Object, error) {
 	if c.failed != nil {
-		return opencdc.Record{}, c.failed
+		return Object{}, c.failed
 	}
 	switch {
 	case c.snapshotIterator != nil:
-		r, err := c.snapshotIterator.Next(ctx)
+		o, err := c.snapshotIterator.NextObject(ctx)
 		if errors.Is(err, sdk.ErrBackoffRetry) {
 			if err := c.switchToCDCIterator(); err != nil {
 				c.failed = err
-				return opencdc.Record{}, err
+				return Object{}, err
 			}
 		}
-		return r, err
+		return o, err
 	case c.cdcIterator != nil:
-		return c.cdcIterator.Next(ctx)
+		return c.cdcIterator.NextObject(ctx)
 	default:
-		return opencdc.Record{}, errors.New("no initialized iterator")
+		return Object{}, errors.New("no initialized iterator")
 	}
 }
 

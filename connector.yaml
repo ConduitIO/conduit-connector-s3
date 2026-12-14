@@ -189,10 +189,111 @@ specification:
       versions listing in key order; use a general purpose bucket on AWS S3 or MinIO, the stores the connector is tested
       against.
 
+    ### Splitting objects into records (readers)
+
+    By default every object is one record, as it always was. `reader.format` splits an object into records instead, and
+    `reader.compression: gzip` decompresses it first:
+
+    | `reader.format` | One record per | Payload |
+    | --- | --- | --- |
+    | `object` (default) | object | the object's bytes (decompressed with `gzip`) |
+    | `jsonl` | line holding a JSON value (`\n` or `\r\n`; lines of only spaces and tabs are not records) | the line, byte for byte |
+    | `cloudtrail` | element of a CloudTrail log file's top-level `Records` array | the element, byte for byte |
+
+    `gzip` works with `object`, `jsonl` and `cloudtrail` (CloudTrail writes `.json.gz`). Concatenated gzip members are one
+    stream.
+
+    `reader.format: parquet` is not supported yet. It is refused when the pipeline is configured, with the error code
+    `s3.source.config_invalid`: a Parquet reader is planned on `apache/arrow-go`, and is held back until its decoded values
+    can be trusted not to change silently.
+
+    A split record's key is `<object key>#<index>`, so records of one object do not collapse on a destination that upserts
+    by key. Its metadata adds `s3.key` (the object key), `s3.reader.index` (from 0) and `s3.reader.records` (the number of
+    records in the object), next to the object's own metadata. Snapshot records stay `snapshot`; in change capture every
+    record of a new object is a `create` and every record of an overwritten one an `update`. A delete is one `delete`
+    record with the object key, whatever the reader.
+
+    **Stale records downstream.** Because split records are keyed by index, a destination that upserts or deletes by key
+    does not see an object's history the way it sees one record per object:
+
+    - Deleting an object emits one `delete` record keyed `<object key>`, not `<object key>#<i>`. The records the object's
+      lines or elements were written under stay in such a destination.
+    - Overwriting an object with one that holds fewer records emits `update` records for `#0` up to the new count only.
+      The records past it (`#n` and up from the old version) stay.
+
+    Nothing is lost; the destination keeps records that no longer exist in the bucket. If that matters, key the records
+    by a field of their own payload with a processor, or have the destination's consumers treat `s3.key` and
+    `s3.reader.records` as the object's current extent.
+
+    **Positions and resume.** Every record of an object except the last carries a position inside the object: the
+    object's key, version id and ETag, the record's index, and the position of the object as a whole. The last record
+    carries the object's position exactly as the default reader would. So the source moves past an object only once its
+    last record is acknowledged, and after a restart it reads the same object version again (by version id, or by ETag in
+    an unversioned bucket) and continues after the last acknowledged record, then goes on with the next object. Resuming
+    never skips a record and, for records acknowledged before the restart, never delivers them again.
+
+    An object is decoded to its end before its first record is emitted. An object that does not decode (a line that is
+    not JSON, a truncated gzip stream, a CloudTrail file of another shape, a record larger than `reader.maxRecordBytes`)
+    stops the source with `s3.reader.<format>_failed` (`jsonl`, `cloudtrail`, `gzip` or `object`), naming the record index, the byte offset where decoding stopped (in the decompressed stream with
+    `gzip`, plus the offset in the stored object) and the object by key hash and version id. None of the object's records
+    are emitted, and none of a partial object is ever passed on as complete. The source does not skip the object: Conduit
+    has no source-side dead-letter queue yet, so the object can only go to a DLQ once the engine supports one. Fix or
+    remove the object (a `prefix` that leaves it out, or delete it) and restart the pipeline.
+
+    **A bad object makes the pipeline recover and fail in a loop.** Conduit treats a source error as recoverable, and with
+    the default `pipelines.error-recovery.max-retries: -1` (infinite) it restarts the pipeline, which reads the same object
+    and fails again, indefinitely. The pipeline shows as recovering, not stopped, and the error with its
+    `s3.reader.<format>_failed` code is in the log and the pipeline status after each attempt. Nothing is delivered past
+    the object, and nothing is lost. To get a pipeline that stays degraded instead, set a finite
+    `pipelines.error-recovery.max-retries` (for example 3): after that many restarts within
+    `pipelines.error-recovery.max-retries-window` the pipeline degrades and stops. `max-same-record-retries` does not help
+    here, because it counts nacks and a source error is not one. The lasting fix is a typed fatal error a connector can
+    return, ConduitIO/conduit#3791; until it ships, this applies to every coded stop of this connector, including the
+    `s3.reader.*` errors below.
+
+    Other errors while reading:
+
+    - `s3.reader.object_changed`: the pipeline stopped inside an object, and on restart that object version is deleted or
+      (in an unversioned bucket) overwritten, so its remaining records cannot be read. The source stops instead of skipping
+      them. Restore the version, or reset the pipeline's position (objects are delivered again).
+    - `s3.reader.cursor_out_of_range`: the saved position names a record past the end of its object. Reset the pipeline's
+      position.
+    - `s3.reader.metadata_conflict`: the object has S3 user metadata named `s3.key`, `s3.reader.index` or
+      `s3.reader.records`, which the reader sets on every record it splits. The source stops instead of overwriting it.
+      Rename that metadata, or use `reader.format: object`.
+
+    Changing `reader.format` or `reader.compression` while the pipeline is inside an object delivers that whole object
+    again with the new reader (the warning `s3.reader.changed_mid_object`); later objects use the new reader. An object
+    with no records (an empty JSON-lines file, an empty `Records` array) produces no record.
+
+    After a restart inside an object, the rest of its records take their metadata (content type and S3 user metadata)
+    from the fresh read of that object version. User metadata of a version does not change, so this is the same unless the
+    store answers differently; `opencdc.readAt` is the time of the new read.
+
+    Memory: an object is held in memory while its records are emitted, as before. Every record of an object carries the
+    position of the object, so a position costs per record what it costs per object with the default reader, and a
+    reader puts many more records in flight: Conduit holds the position of every record in flight until it is
+    acknowledged. A change capture position is bounded by the format's hard limit on the early set (16384 entries, which
+    is also the most `cdc.maxEarlyObjects` accepts): about 80 + key length + 20 x `cdc.maxEarlyObjects` bytes, plus about
+    22 bytes per tracked upload. A cursor adds the key, version id and ETag again.
+
+    Worst case at the default settings (`cdc.maxEarlyObjects` 16384, `cdc.maxTrackedUploads` 256, keys of 1 KiB): about
+    16384 x 20 + 256 x 22 + 3 x 1024 + 80, roughly 340 KB per record in flight. Multiply by the records in flight:
+    1000 records is about 340 MB, 10000 about 3.4 GB. That worst case needs a full early set, which happens only when
+    more than 16384 new objects arrive within `lookbackPeriod`; snapshot positions are a few hundred bytes plus the
+    tracked uploads. On a busy bucket with objects that hold many records, lower `cdc.maxEarlyObjects` (positions shrink
+    by 20 bytes per entry) or bound the records in flight. A reader buffers at most about `reader.maxRecordBytes` of
+    decompressed input beyond the record it returns.
+
+    Rollback: a position inside an object has a new format (v3). An older connector refuses it at `Open` with
+    `s3.source.position_invalid` instead of skipping the rest of the object; positions of an object's last record, and
+    every position of the default reader, keep the format older connectors read.
+
     ### Record Keys
 
     The S3 object key uniquely identifies the objects in an Amazon S3 bucket, which
-    is why a record key is the key read from the S3 bucket.
+    is why a record key is the key read from the S3 bucket. With a reader that splits
+    objects, the key is `<object key>#<index>` (see above).
 
     ## Destination
 
@@ -537,6 +638,40 @@ specification:
         description: the S3 key prefix.
         type: string
         default: ""
+        validations: []
+      - name: reader.compression
+        description: |-
+          Decompression applied to an object before reader.format: none (the
+          default) or gzip. gzip works with object, jsonl and cloudtrail. A corrupt or truncated gzip stream stops the source with
+          the error code s3.reader.gzip_failed.
+        type: string
+        default: none
+        validations:
+          - type: inclusion
+            value: none,gzip
+      - name: reader.format
+        description: |-
+          How an object is split into records. object (the default) emits the
+          whole object as one record, as before. jsonl emits one record per
+          line holding a JSON value. cloudtrail emits one record per element of
+          a CloudTrail log file's Records array. parquet is not supported yet and
+          is refused with the error code s3.source.config_invalid. An object that
+          does not decode to its end stops the source with the error code
+          s3.reader.<format>_failed, naming the record index and the byte offset;
+          none of its records are emitted.
+        type: string
+        default: object
+        validations:
+          - type: inclusion
+            value: object,jsonl,cloudtrail,parquet
+      - name: reader.maxRecordBytes
+        description: |-
+          The largest record a reader emits, in bytes (with reader.format object
+          and gzip, the largest decompressed object). A larger record stops the
+          source with s3.reader.<format>_failed. It also bounds the decompressed
+          input a reader buffers. 0 is the default.
+        type: int
+        default: "67108864"
         validations: []
       - name: sdk.batch.delay
         description: |-

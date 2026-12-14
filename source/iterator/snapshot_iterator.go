@@ -248,15 +248,22 @@ func (w *SnapshotIterator) HasNext(ctx context.Context) bool {
 // versions of tracked uploads, and objects that changed or disappeared after
 // the listing are skipped: change capture delivers them.
 func (w *SnapshotIterator) Next(ctx context.Context) (opencdc.Record, error) {
+	o, err := w.NextObject(ctx)
+	return o.Record, err
+}
+
+// NextObject is Next with the identity of the object version the record was
+// read from.
+func (w *SnapshotIterator) NextObject(ctx context.Context) (Object, error) {
 	for {
 		if w.listErr != nil {
-			return opencdc.Record{}, w.listErr
+			return Object{}, w.listErr
 		}
 		if err := w.advance(ctx); err != nil {
 			if errors.Is(err, sdk.ErrBackoffRetry) {
-				return opencdc.Record{}, err
+				return Object{}, err
 			}
-			return opencdc.Record{}, w.fail(err)
+			return Object{}, w.fail(err)
 		}
 		listed := w.page.Contents[w.index]
 		if !w.belongsToSnapshot(listed) {
@@ -265,7 +272,7 @@ func (w *SnapshotIterator) Next(ctx context.Context) (opencdc.Record, error) {
 		}
 		rec, skip, err := w.read(ctx, listed)
 		if err != nil {
-			return opencdc.Record{}, w.fail(err)
+			return Object{}, w.fail(err)
 		}
 		// Everything that can fail is behind us: only now move on.
 		w.index++
@@ -298,7 +305,7 @@ func (w *SnapshotIterator) belongsToSnapshot(o types.Object) bool {
 
 // read fetches the listed version. skip is true when the object changed or
 // disappeared after it was listed.
-func (w *SnapshotIterator) read(ctx context.Context, listed types.Object) (rec opencdc.Record, skip bool, err error) {
+func (w *SnapshotIterator) read(ctx context.Context, listed types.Object) (rec Object, skip bool, err error) {
 	key := aws.ToString(listed.Key)
 	object, err := w.client.GetObject(ctx, &s3.GetObjectInput{
 		Bucket:  aws.String(w.cfg.Bucket),
@@ -308,30 +315,36 @@ func (w *SnapshotIterator) read(ctx context.Context, listed types.Object) (rec o
 	if err != nil {
 		if isGone(err) {
 			w.log.Debug().Str("key_hash", logsafe.KeyHash([]byte(key))).Msg("object changed or was deleted after it was listed; change capture delivers what replaced it")
-			return opencdc.Record{}, true, nil
+			return Object{}, true, nil
 		}
-		return opencdc.Record{}, false, fmt.Errorf("could not fetch the next object: %w", err)
+		return Object{}, false, fmt.Errorf("could not fetch the next object: %w", err)
 	}
 	defer object.Body.Close()
 	if !sameSecond(object.LastModified, listed.LastModified) {
 		// Same content written again after the listing: the ETag matches, the
 		// time does not. Delivering it here would deliver it again from CDC.
 		w.log.Debug().Str("key_hash", logsafe.KeyHash([]byte(key))).Msg("object was overwritten with the same content after it was listed; change capture delivers it")
-		return opencdc.Record{}, true, nil
+		return Object{}, true, nil
 	}
 	body, err := io.ReadAll(object.Body)
 	if err != nil {
-		return opencdc.Record{}, false, fmt.Errorf("could not read the object's body: %w", err)
+		return Object{}, false, fmt.Errorf("could not read the object's body: %w", err)
 	}
 	p, err := position.SnapshotV2{Cut: w.cut, LastKey: key, Tracked: w.tracked}.ToRecordPosition()
 	if err != nil {
-		return opencdc.Record{}, false, fmt.Errorf("could not encode the position for the object with key hash %s: %w", logsafe.KeyHash([]byte(key)), err)
+		return Object{}, false, fmt.Errorf("could not encode the position for the object with key hash %s: %w", logsafe.KeyHash([]byte(key)), err)
 	}
 	m := opencdc.Metadata{MetadataS3HeaderPrefix + MetadataContentType: aws.ToString(object.ContentType)}
 	for k, v := range object.Metadata {
 		m[k] = v
 	}
-	return sdk.Util.Source.NewRecordSnapshot(p, m, opencdc.RawData(key), opencdc.RawData(body)), false, nil
+	return Object{
+		Record:    sdk.Util.Source.NewRecordSnapshot(p, m, opencdc.RawData(key), opencdc.RawData(body)),
+		Key:       key,
+		VersionID: aws.ToString(object.VersionId),
+		ETag:      aws.ToString(listed.ETag),
+		Modified:  aws.ToTime(listed.LastModified),
+	}, false, nil
 }
 
 func (w *SnapshotIterator) Stop() {}

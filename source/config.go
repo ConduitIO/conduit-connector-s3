@@ -16,10 +16,12 @@ package source
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
 	"github.com/conduitio/conduit-connector-s3/config"
+	"github.com/conduitio/conduit-connector-s3/source/reader"
 	sdk "github.com/conduitio/conduit-connector-sdk"
 )
 
@@ -41,6 +43,10 @@ const (
 	ConfigKeyMaxPendingUploadAge    = "cdc.maxPendingUploadAge"
 	ConfigKeyAllowMissedUploads     = "cdc.allowMissedUploads"
 	ConfigKeyAllowUnversionedBucket = "cdc.allowUnversionedBucket"
+
+	ConfigKeyReaderFormat         = "reader.format"
+	ConfigKeyReaderCompression    = "reader.compression"
+	ConfigKeyReaderMaxRecordBytes = "reader.maxRecordBytes"
 
 	// MinExactLookback is the smallest lookbackPeriod exact resume is claimed
 	// for. Values from 1s up to it are deprecated (accepted with a warning,
@@ -123,6 +129,50 @@ type Config struct {
 	// bucket (needs s3:GetBucketVersioning to verify), or set this to true to
 	// accept that deletes are not captured and overwrites arrive as creates.
 	AllowUnversionedBucket bool `json:"cdc.allowUnversionedBucket" default:"false"`
+
+	// How an object is split into records. object (the default) emits the
+	// whole object as one record, as before. jsonl emits one record per
+	// line holding a JSON value. cloudtrail emits one record per element of
+	// a CloudTrail log file's Records array. parquet is not supported yet and
+	// is refused with the error code s3.source.config_invalid. An object that
+	// does not decode to its end stops the source with the error code
+	// s3.reader.<format>_failed, naming the record index and the byte offset;
+	// none of its records are emitted.
+	ReaderFormat string `json:"reader.format" default:"object" validate:"inclusion=object|jsonl|cloudtrail|parquet"`
+	// Decompression applied to an object before reader.format: none (the
+	// default) or gzip. gzip works with object, jsonl and cloudtrail. A corrupt or truncated gzip stream stops the source with
+	// the error code s3.reader.gzip_failed.
+	ReaderCompression string `json:"reader.compression" default:"none" validate:"inclusion=none|gzip"`
+	// The largest record a reader emits, in bytes (with reader.format object
+	// and gzip, the largest decompressed object). A larger record stops the
+	// source with s3.reader.<format>_failed. It also bounds the decompressed
+	// input a reader buffers. 0 is the default.
+	ReaderMaxRecordBytes int `json:"reader.maxRecordBytes" default:"67108864"`
+}
+
+// ErrConfigInvalid is the stable error code of a source configuration that
+// passes the parameter specification but cannot be used.
+var ErrConfigInvalid = errors.New("s3.source.config_invalid")
+
+// readerFormatParquet is accepted by the parameter specification so that it
+// is refused with ErrConfigInvalid and a reason, not a generic error.
+const readerFormatParquet = "parquet"
+
+// ReaderConfig returns the reader settings. Unset values (a Config built in
+// code rather than parsed with the specification's defaults) are the
+// defaults.
+func (c *Config) ReaderConfig() reader.Config {
+	rc := reader.Config{Format: c.ReaderFormat, Compression: c.ReaderCompression, MaxRecordBytes: c.ReaderMaxRecordBytes}
+	if rc.Format == "" {
+		rc.Format = reader.FormatObject
+	}
+	if rc.Compression == "" {
+		rc.Compression = reader.CompressionNone
+	}
+	if rc.MaxRecordBytes == 0 {
+		rc.MaxRecordBytes = reader.DefaultMaxRecordBytes
+	}
+	return rc
 }
 
 // Validate implements sdk.Validatable: the SDK calls it automatically after
@@ -151,6 +201,17 @@ func (c *Config) Validate(ctx context.Context) error {
 	if c.MaxPendingUploadAge < c.LookbackPeriod {
 		return fmt.Errorf("%s: %v is below %s (%v); an upload younger than the lookback must always be tracked, so raise %s",
 			ConfigKeyMaxPendingUploadAge, c.MaxPendingUploadAge, ConfigKeyLookbackPeriod, c.LookbackPeriod, ConfigKeyMaxPendingUploadAge)
+	}
+	// Invariant 6: the Parquet reader is held back until it is built on a
+	// library whose decoded values can be trusted; refuse it with a code
+	// rather than read Parquet that could change silently.
+	// guard: parquet-format-refused tests=TestConfig_Validate_ParquetRefused
+	if c.ReaderFormat == readerFormatParquet {
+		return fmt.Errorf("%w: %s: parquet is not supported yet (a reader on apache/arrow-go is planned); use object, jsonl or cloudtrail",
+			ErrConfigInvalid, ConfigKeyReaderFormat)
+	}
+	if err := c.ReaderConfig().Validate(); err != nil {
+		return fmt.Errorf("%s, %s, %s: %w", ConfigKeyReaderFormat, ConfigKeyReaderCompression, ConfigKeyReaderMaxRecordBytes, err)
 	}
 	if err := config.ValidateEndpoint(c.AWSEndpoint); err != nil {
 		return err

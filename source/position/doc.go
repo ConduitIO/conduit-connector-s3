@@ -14,7 +14,7 @@
 
 // Package position encodes and parses the S3 source's record positions.
 //
-// Two formats exist:
+// Three formats exist:
 //
 //   - v1 (`<key>_s<unix seconds>` / `<key>_c<unix seconds>`), written by
 //     v0.9.x. It is parsed only to upgrade a pipeline (see Parse).
@@ -23,6 +23,10 @@
 //     cut, the last key delivered and the tracked uploads (SnapshotV2). A
 //     change capture position holds the settled cut S, the early set E and the
 //     tracked uploads R (CDCV2).
+//   - v3 (binary, starts with 0x00 0x03): a record inside an object split by a
+//     reader (ObjectCursor): the object version, the record index, and the v2
+//     position of the object's last record. Only records before an object's
+//     last one carry it; every other record carries v2 as before.
 //
 // Invariants enforced here:
 //

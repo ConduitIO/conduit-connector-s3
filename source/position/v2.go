@@ -525,18 +525,31 @@ func (r *reader) tracked() []TrackedUpload {
 	return out
 }
 
-// Parsed is a persisted position of either format. Exactly one of V1 and V2 is
-// set, or neither for a nil position (a fresh start).
+// Parsed is a persisted position of any format. Exactly one of V1 and V2 is
+// set, or neither for a nil position (a fresh start). Cursor is set for a v3
+// position (a record inside an object); V2 is then the object's own position.
 type Parsed struct {
-	V1 *Position
-	V2 *V2
+	V1     *Position
+	V2     *V2
+	Cursor *ObjectCursor
 }
 
-// Parse reads a persisted position of either format. v1 positions are read
+// Parse reads a persisted position of any format. v1 positions are read
 // only to upgrade them (see the design's "Upgrade from v1 positions").
 func Parse(p opencdc.Position) (Parsed, error) {
 	if len(p) == 0 {
 		return Parsed{}, nil
+	}
+	if IsCursor(p) {
+		c, err := ParseCursor(p)
+		if err != nil {
+			return Parsed{}, err
+		}
+		v, err := ParseV2(c.Object)
+		if err != nil {
+			return Parsed{}, err
+		}
+		return Parsed{V2: &v, Cursor: &c}, nil
 	}
 	if IsV2(p) {
 		v, err := ParseV2(p)
