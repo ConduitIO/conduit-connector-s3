@@ -62,6 +62,14 @@ test-acceptance:
 		go test -race -count=1 -timeout 40m -run '^TestAcceptanceV2$$' .
 	@scripts/check-acceptance-report.sh acceptance-report.json
 
+# Guard mutation gate (tools/guardmut): removes each `// guard:` marker in
+# source and destination and requires the named tests to fail. No Docker:
+# every guard names unit tests.
+.PHONY: guardmut
+guardmut:
+	cd tools && go run ./guardmut -root .. -dirs source,destination \
+		-baseline ../.github/guardmut-baseline.txt -guards ../.github/guardmut-guards.txt -timeout 10m $(GUARDMUT_FLAGS)
+
 .PHONY: lint
 lint:
 	golangci-lint run

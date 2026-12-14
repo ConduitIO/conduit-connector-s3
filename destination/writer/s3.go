@@ -418,14 +418,15 @@ func (w *S3) ProbeConditionalWrites(ctx context.Context, endpoint string) (probe
 		return probeKey, nil, w.auth.Scrub(ctx, w.probeError(perr, where, "first"))
 	}
 	perr := put()
-	switch {
-	case perr == nil:
-		// Invariant 1 and 3: without an enforced condition a redelivered
-		// batch could replace an object whose records were acknowledged.
-		// guard: conditional-write-probe tests=TestProbeConditionalWrites_IgnoredIsRefused|TestDestination_Open_RefusesStoreIgnoringConditionalWrites
+	// Invariant 1 and 3: without an enforced condition a redelivered batch
+	// could replace an object whose records were acknowledged.
+	// guard: conditional-write-probe tests=TestProbeConditionalWrites_IgnoredIsRefused|TestDestination_Open_RefusesStoreIgnoringConditionalWrites pkgs=./destination
+	if perr == nil {
 		return probeKey, nil, fmt.Errorf("%w: the store ignored If-None-Match: * and overwrote an existing object (%s), so conditional writes give no protection there. "+
 			"Use a store that enforces conditional PutObject, or set conditionalWrites to false to accept unconditional writes (keys stay unique by construction, but a key collision would overwrite an acknowledged object silently)",
 			ErrConditionalWritesIgnored, where)
+	}
+	switch {
 	case isPreconditionFailed(perr):
 		return probeKey, nil, nil
 	default:
