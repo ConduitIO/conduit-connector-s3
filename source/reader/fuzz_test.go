@@ -19,7 +19,14 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"strings"
 	"testing"
+
+	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/decimal128"
+	"github.com/apache/arrow-go/v18/parquet"
+	"github.com/apache/arrow-go/v18/parquet/compress"
 )
 
 // checkDecoder holds every reader to the package invariants on arbitrary
@@ -49,7 +56,7 @@ func checkDecoder(t *testing.T, c Config, body []byte, validJSON bool) {
 			t.Fatalf("error is not a *reader.Error: %T %v", err, err)
 		}
 		switch re.Code {
-		case ErrObjectFailed, ErrJSONLFailed, ErrCloudTrailFailed, ErrGzipFailed:
+		case ErrObjectFailed, ErrJSONLFailed, ErrCloudTrailFailed, ErrGzipFailed, ErrParquetFailed:
 		default:
 			t.Fatalf("unknown code %v", re.Code)
 		}
@@ -81,7 +88,7 @@ func checkDecoder(t *testing.T, c Config, body []byte, validJSON bool) {
 }
 
 func fuzzCfg(format string, gzipped bool) Config {
-	c := Config{Format: format, Compression: CompressionNone, MaxRecordBytes: 4096}
+	c := Config{Format: format, Compression: CompressionNone, MaxRecordBytes: 4096, MaxRowGroupBytes: 1 << 20}
 	if gzipped {
 		c.Compression = CompressionGzip
 	}
@@ -115,4 +122,46 @@ func FuzzGzipObject(f *testing.F) {
 	f.Fuzz(func(t *testing.T, body []byte) {
 		checkDecoder(t, fuzzCfg(FormatObject, true), body, false)
 	})
+}
+
+// FuzzParquet runs the parquet reader on arbitrary bytes. The seed corpus in
+// testdata holds the malformed files found while fuzzing the earlier reader
+// (xitongsys-*, and the input that crashed it), plus valid files written by
+// arrow-go below.
+func FuzzParquet(f *testing.F) {
+	sc := arrow.NewSchema([]arrow.Field{
+		{Name: "n", Type: arrow.PrimitiveTypes.Int64, Nullable: true},
+		{Name: "s", Type: arrow.BinaryTypes.String, Nullable: true},
+		{Name: "l", Type: arrow.ListOf(arrow.PrimitiveTypes.Int32), Nullable: true},
+		{Name: "m", Type: arrow.MapOf(arrow.BinaryTypes.String, arrow.PrimitiveTypes.Int64), Nullable: true},
+		{Name: "d", Type: &arrow.Decimal128Type{Precision: 10, Scale: 2}, Nullable: true},
+		{Name: "ts", Type: &arrow.TimestampType{Unit: arrow.Microsecond, TimeZone: "UTC"}, Nullable: true},
+	}, nil)
+	rec := build(f, sc, func(b *array.RecordBuilder) {
+		for i := 0; i < 3; i++ {
+			appendFuzzRow(b, i)
+		}
+	})
+	for _, codec := range []compress.Compression{compress.Codecs.Uncompressed, compress.Codecs.Snappy, compress.Codecs.Zstd} {
+		f.Add(writeParquet(f, rec, 2, parquet.WithCompression(codec)))
+	}
+	f.Add(writeParquet(f, rec, 2, parquet.WithDictionaryDefault(false)))
+	f.Add([]byte("PAR1PAR1"))
+	f.Fuzz(func(t *testing.T, body []byte) {
+		checkDecoder(t, fuzzCfg(FormatParquet, false), body, true)
+	})
+}
+
+func appendFuzzRow(b *array.RecordBuilder, i int) {
+	b.Field(0).(*array.Int64Builder).Append(int64(i))
+	b.Field(1).(*array.StringBuilder).Append(strings.Repeat("s", i))
+	lb := b.Field(2).(*array.ListBuilder)
+	lb.Append(true)
+	lb.ValueBuilder().(*array.Int32Builder).Append(int32(i))
+	mb := b.Field(3).(*array.MapBuilder)
+	mb.Append(true)
+	mb.KeyBuilder().(*array.StringBuilder).Append("k")
+	mb.ItemBuilder().(*array.Int64Builder).Append(int64(i))
+	b.Field(4).(*array.Decimal128Builder).Append(decimal128.FromI64(int64(i * 100)))
+	b.Field(5).(*array.TimestampBuilder).Append(arrow.Timestamp(int64(i) * 1e6))
 }

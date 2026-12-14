@@ -20,15 +20,17 @@
 //
 //   - jsonl: one record per line holding a JSON value; whitespace-only lines
 //     are not records.
+//
 //   - cloudtrail: one record per element of the top-level "Records" array of
 //     a CloudTrail log file.
+//
 //   - object with gzip: the decompressed object as one record.
 //
-// gzip wraps jsonl, cloudtrail and object.
+//   - parquet: one record per row, a JSON object in schema order, read with
+//     apache/arrow-go through pqarrow (see parquetDecoder for the checks and
+//     the README for the value mapping).
 //
-// Parquet is not supported yet: it needs a reader whose decoded values can be
-// trusted (invariant 6), planned on apache/arrow-go. The source refuses
-// reader.format parquet at configure time.
+// gzip wraps jsonl, cloudtrail and object, not parquet.
 //
 // Invariants:
 //

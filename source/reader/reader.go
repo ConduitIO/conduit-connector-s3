@@ -31,6 +31,8 @@ const (
 	// FormatCloudTrail emits one record per element of a CloudTrail log
 	// file's "Records" array.
 	FormatCloudTrail = "cloudtrail"
+	// FormatParquet emits one record per Parquet row, as a JSON object.
+	FormatParquet = "parquet"
 )
 
 // Compressions (reader.compression).
@@ -42,12 +44,17 @@ const (
 // DefaultMaxRecordBytes is the default of reader.maxRecordBytes.
 const DefaultMaxRecordBytes = 64 << 20
 
+// DefaultMaxRowGroupBytes is the default of reader.parquet.maxRowGroupBytes:
+// 256 MiB, the largest row group Amazon Security Lake accepts.
+const DefaultMaxRowGroupBytes = 256 << 20
+
 // Stable error codes. Every *Error wraps exactly one of them.
 var (
 	ErrObjectFailed     = errors.New("s3.reader.object_failed")
 	ErrJSONLFailed      = errors.New("s3.reader.jsonl_failed")
 	ErrCloudTrailFailed = errors.New("s3.reader.cloudtrail_failed")
 	ErrGzipFailed       = errors.New("s3.reader.gzip_failed")
+	ErrParquetFailed    = errors.New("s3.reader.parquet_failed")
 )
 
 // Config selects how an object is split.
@@ -55,19 +62,28 @@ type Config struct {
 	Format         string
 	Compression    string
 	MaxRecordBytes int
+	// MaxRowGroupBytes bounds a Parquet row group: its declared sizes, each
+	// page's declared size, and (twice it) the memory decoding it may use.
+	MaxRowGroupBytes int64
 }
 
 // Validate rejects unknown values and combinations that cannot work.
 func (c Config) Validate() error {
 	switch c.Format {
-	case FormatObject, FormatJSONL, FormatCloudTrail:
+	case FormatObject, FormatJSONL, FormatCloudTrail, FormatParquet:
 	default:
-		return fmt.Errorf("unknown format %q; use one of %s, %s, %s", c.Format, FormatObject, FormatJSONL, FormatCloudTrail)
+		return fmt.Errorf("unknown format %q; use one of %s, %s, %s, %s", c.Format, FormatObject, FormatJSONL, FormatCloudTrail, FormatParquet)
 	}
 	switch c.Compression {
 	case CompressionNone, CompressionGzip:
 	default:
 		return fmt.Errorf("unknown compression %q; use %s or %s", c.Compression, CompressionNone, CompressionGzip)
+	}
+	if c.Format == FormatParquet && c.Compression == CompressionGzip {
+		return errors.New("parquet cannot be combined with gzip: Parquet pages carry their own compression; use compression none")
+	}
+	if c.Format == FormatParquet && c.MaxRowGroupBytes < 1 {
+		return fmt.Errorf("max row group bytes must be positive, got %d", c.MaxRowGroupBytes)
 	}
 	if c.MaxRecordBytes < 1 {
 		return fmt.Errorf("max record bytes must be positive, got %d", c.MaxRecordBytes)
@@ -96,6 +112,11 @@ type Error struct {
 	// CompressedOffset is the offset in the stored object up to which the
 	// gzip stream was consumed when it failed; -1 without gzip.
 	CompressedOffset int64
+	// RowGroup and Column locate a Parquet failure: the row group index (-1
+	// for the file's footer or schema) and the column ("" when the failure
+	// is not in one column). Set only with ErrParquetFailed.
+	RowGroup int
+	Column   string
 	// Reason says what was wrong, without quoting the data.
 	Reason string
 }
@@ -104,6 +125,16 @@ func (e *Error) Error() string {
 	s := fmt.Sprintf("%v: record %d, byte offset %d", e.Code, e.Index, e.Offset)
 	if e.CompressedOffset >= 0 {
 		s += fmt.Sprintf(", compressed offset %d", e.CompressedOffset)
+	}
+	if errors.Is(e.Code, ErrParquetFailed) {
+		if e.RowGroup >= 0 {
+			s += fmt.Sprintf(", row group %d", e.RowGroup)
+		} else {
+			s += ", file metadata"
+		}
+		if e.Column != "" {
+			s += fmt.Sprintf(", column %q", e.Column)
+		}
 	}
 	return s + ": " + e.Reason
 }
@@ -138,6 +169,8 @@ func Open(cfg Config, body []byte) Decoder {
 		return newJSONL(r, limit)
 	case FormatCloudTrail:
 		return newCloudTrail(r, limit)
+	case FormatParquet:
+		return newParquet(body, limit, cfg.MaxRowGroupBytes)
 	default:
 		return &objectDecoder{r: r, limit: limit}
 	}

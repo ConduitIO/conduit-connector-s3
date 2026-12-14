@@ -8,7 +8,8 @@ cursor-inside-object
 cursor-needs-reader
 last-record-carries-object-position
 multipart-hold-off-refused
-parquet-format-refused
+parquet-column-length
+parquet-row-group-checked
 reader-decodes-whole-object-first
 reader-metadata-no-overwrite
 resume-object-gone-stops

@@ -26,6 +26,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/memory"
+	"github.com/apache/arrow-go/v18/parquet"
+	"github.com/apache/arrow-go/v18/parquet/pqarrow"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/conduitio/conduit-commons/opencdc"
@@ -43,12 +48,64 @@ import (
 // line of every object must be delivered, and no acked line may come twice:
 // a resume inside an object continues after the last acked line, never from
 // the start of the object and never past a line that was not acked.
-func TestMinIO_ReaderKillMidObject(t *testing.T) { //nolint:gocyclo // one scenario read top to bottom
+//
+// It runs twice: gzip JSON lines, and Parquet files of several row groups
+// (so a resume lands inside a row group as well as between them).
+func TestMinIO_ReaderKillMidObject(t *testing.T) {
+	t.Run("jsonl+gzip", func(t *testing.T) {
+		readerKillMidObject(t, map[string]string{"reader.format": reader.FormatJSONL, "reader.compression": reader.CompressionGzip}, gzipLines)
+	})
+	t.Run("parquet", func(t *testing.T) {
+		readerKillMidObject(t, map[string]string{"reader.format": reader.FormatParquet}, parquetRows)
+	})
+}
+
+// gzipLines encodes ids as gzip JSON lines.
+func gzipLines(_ *testing.T, ids []string) []byte {
+	var b strings.Builder
+	for i, id := range ids {
+		fmt.Fprintf(&b, "{\"id\":%q,\"pad\":%q}\n", id, strings.Repeat("x", i%13))
+	}
+	var buf bytes.Buffer
+	w := gzip.NewWriter(&buf)
+	_, _ = w.Write([]byte(b.String()))
+	_ = w.Close()
+	return buf.Bytes()
+}
+
+// parquetRows writes ids as a Parquet file with arrow-go, three rows per row
+// group.
+func parquetRows(t *testing.T, ids []string) []byte {
+	sc := arrow.NewSchema([]arrow.Field{{Name: "id", Type: arrow.BinaryTypes.String}, {Name: "n", Type: arrow.PrimitiveTypes.Int64}}, nil)
+	b := array.NewRecordBuilder(memory.NewGoAllocator(), sc)
+	defer b.Release()
+	for i, id := range ids {
+		b.Field(0).(*array.StringBuilder).Append(id)
+		b.Field(1).(*array.Int64Builder).Append(int64(i))
+	}
+	rec := b.NewRecordBatch()
+	defer rec.Release()
+	var buf bytes.Buffer
+	w, err := pqarrow.NewFileWriter(sc, &buf, parquet.NewWriterProperties(parquet.WithMaxRowGroupLength(3)), pqarrow.DefaultWriterProps())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Write(rec); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func readerKillMidObject(t *testing.T, settings map[string]string, encode func(*testing.T, []string) []byte) { //nolint:gocyclo // one scenario read top to bottom
 	ctx := context.Background()
 	client, cfg := minioSourceEnv(t, "")
 	setLookback(cfg, "3s")
-	cfg["reader.format"] = reader.FormatJSONL
-	cfg["reader.compression"] = reader.CompressionGzip
+	for k, v := range settings {
+		cfg[k] = v
+	}
 	bucket := cfg["aws.bucket"]
 	if _, err := client.PutBucketVersioning(ctx, &s3.PutBucketVersioningInput{Bucket: &bucket,
 		VersioningConfiguration: &types.VersioningConfiguration{Status: types.BucketVersioningStatusEnabled}}); err != nil {
@@ -58,18 +115,12 @@ func TestMinIO_ReaderKillMidObject(t *testing.T) { //nolint:gocyclo // one scena
 	var mu sync.Mutex
 	want := map[string]bool{} // every line written
 	put := func(key string, n int) {
-		var b strings.Builder
 		var ids []string
 		for i := 0; i < n; i++ {
-			id := fmt.Sprintf("%s/%d", key, i)
-			ids = append(ids, id)
-			fmt.Fprintf(&b, "{\"id\":%q,\"pad\":%q}\n", id, strings.Repeat("x", i%13))
+			ids = append(ids, fmt.Sprintf("%s/%d", key, i))
 		}
-		var buf bytes.Buffer
-		w := gzip.NewWriter(&buf)
-		_, _ = w.Write([]byte(b.String()))
-		_ = w.Close()
-		if _, err := client.PutObject(ctx, &s3.PutObjectInput{Bucket: &bucket, Key: &key, Body: bytes.NewReader(buf.Bytes())}); err != nil {
+		body := encode(t, ids)
+		if _, err := client.PutObject(ctx, &s3.PutObjectInput{Bucket: &bucket, Key: &key, Body: bytes.NewReader(body)}); err != nil {
 			t.Errorf("put %s: %v", key, err)
 			return
 		}
