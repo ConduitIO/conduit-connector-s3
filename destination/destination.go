@@ -29,6 +29,7 @@ import (
 	"github.com/conduitio/conduit-connector-s3/destination/format"
 	"github.com/conduitio/conduit-connector-s3/destination/format/typedparquet"
 	"github.com/conduitio/conduit-connector-s3/destination/partitioner"
+	"github.com/conduitio/conduit-connector-s3/destination/securitylake"
 	"github.com/conduitio/conduit-connector-s3/destination/writer"
 	"github.com/conduitio/conduit-connector-s3/internal/logsafe"
 	sdk "github.com/conduitio/conduit-connector-sdk"
@@ -71,6 +72,8 @@ type Destination struct {
 	typedSchemas map[string]*typedparquet.Schema
 	// getSchema fetches a registered schema; a field so tests can replace it.
 	getSchema func(ctx context.Context, subject string, version int) (schema.Schema, error)
+	// lake is the Security Lake layout; nil for the default layout.
+	lake *securitylake.Layout
 }
 
 func NewDestination() sdk.Destination {
@@ -121,13 +124,26 @@ func (d *Destination) Open(ctx context.Context) error {
 		ConditionalWrites:    d.config.ConditionalWrites,
 		RoleARN:              d.config.AWSAssumeRoleARN,
 		ExternalID:           d.config.AWSAssumeRoleExternalID,
+		NoACL:                d.config.Layout == LayoutSecurityLake,
 	})
 	if err != nil {
 		return err
 	}
 
-	if err := d.probeConditionalWrites(ctx, w); err != nil {
-		return err
+	probe := true //nolint:staticcheck // QF1007: the guard below must stay its own statement for guardmut
+	// The Open probe writes under the prefix and deletes the object. Under a
+	// Security Lake custom source the provider role cannot delete and the
+	// lake's lifecycle rule does not cover the probe's key, so every Open
+	// would leave an object that never expires (#3807, SL8). Keys stay unique
+	// and PutObject keeps If-None-Match, so no write can replace an object.
+	// guard: securitylake-no-probe tests=TestSecurityLake_OpenWritesNoProbe
+	if d.config.Layout == LayoutSecurityLake {
+		probe = false
+	}
+	if probe {
+		if err := d.probeConditionalWrites(ctx, w); err != nil {
+			return err
+		}
 	}
 
 	d.Writer = w
@@ -140,6 +156,9 @@ func (d *Destination) Open(ctx context.Context) error {
 	}
 	if d.now == nil {
 		d.now = time.Now
+	}
+	if d.config.Layout == LayoutSecurityLake {
+		return d.openSecurityLake(ctx)
 	}
 	return nil
 }
@@ -196,6 +215,9 @@ func (d *Destination) checkBucketEncryption(ctx context.Context, w *writer.S3) {
 // It returns the number of records, from the start of the slice, that are
 // stored: the SDK acks exactly those and nacks the rest with the error.
 func (d *Destination) Write(ctx context.Context, records []opencdc.Record) (int, error) {
+	if d.lake != nil {
+		return d.writeSecurityLake(ctx, records)
+	}
 	if d.encoder.ParquetTyped {
 		// Records with different payload schemas go to different objects,
 		// so typed Parquet always groups, with or without a partitioner.

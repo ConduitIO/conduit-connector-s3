@@ -1260,6 +1260,17 @@ pipelines:
           # Type: bool
           # Required: no
           format.parquet.typed: "false"
+          # The object layout: "default" (the format's objects under prefix,
+          # with partitioner) or "security-lake" (OCSF 1.3.0 events as typed
+          # Parquet in Amazon Security Lake custom sources: one class per object
+          # under
+          # ext/<source>/<sourceVersion>/region=<r>/accountId=<a>/eventDay=<YYYYMMDD>/).
+          # security-lake needs format parquet, no prefix and no partitioner; it
+          # writes no Open probe, and cuts objects at 64 MiB. A record it cannot
+          # place fails with a securitylake.* code (see the README).
+          # Type: string
+          # Required: no
+          layout: "default"
           # The directory layout under the prefix (<name> is the object name,
           # <UnixNano>-<writer id>-<counter>). "none" writes every batch to
           # <prefix>/<name>.<ext>, as earlier versions do. The others reproduce
@@ -1317,6 +1328,26 @@ pipelines:
           # Type: string
           # Required: no
           prefix: ""
+          # The accountId partition for layout security-lake (12 digits). A
+          # record whose cloud.account.uid differs fails with
+          # securitylake.account_mismatch; a record with no account goes to
+          # accountId=external.
+          # Type: string
+          # Required: no
+          securityLake.accountId: ""
+          # The region partition for layout security-lake. Empty means
+          # aws.region.
+          # Type: string
+          # Required: no
+          securityLake.region: ""
+          # Custom sources for layout security-lake: comma-separated
+          # <class_uid>:<sourceName>:<sourceVersion> entries, one per OCSF
+          # class, as Security Lake created them (for example
+          # 3002:okta-auth:1.0). A record of another class fails with
+          # securitylake.class_unrouted.
+          # Type: string
+          # Required: no
+          securityLake.sources: ""
           # Maximum delay before an incomplete batch is written to the
           # destination.
           # Type: duration
