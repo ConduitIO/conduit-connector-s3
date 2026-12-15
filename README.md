@@ -225,13 +225,54 @@ By default every object is one record, as it always was. `reader.format` splits 
 | `object` (default) | object | the object's bytes (decompressed with `gzip`) |
 | `jsonl` | line holding a JSON value (`\n` or `\r\n`; lines of only spaces and tabs are not records) | the line, byte for byte |
 | `cloudtrail` | element of a CloudTrail log file's top-level `Records` array | the element, byte for byte |
+| `parquet` | row | the row as a JSON object, top-level columns in schema order (see the table below) |
 
 `gzip` works with `object`, `jsonl` and `cloudtrail` (CloudTrail writes `.json.gz`). Concatenated gzip members are one
-stream.
+stream. `parquet` with `gzip` is refused with `s3.source.config_invalid`: Parquet pages carry their own compression.
 
-`reader.format: parquet` is not supported yet. It is refused when the pipeline is configured, with the error code
-`s3.source.config_invalid`: a Parquet reader is planned on `apache/arrow-go`, and is held back until its decoded values
-can be trusted not to change silently.
+**Parquet.** Files are read with Apache Arrow Go (`apache/arrow-go/v18/parquet`, through `pqarrow`), one row group at
+a time. Each row is one record whose payload is a JSON object. A JSON object, not `opencdc.StructuredData`, because
+structured data crosses the plugin protocol as a protobuf `Struct`, which holds every number as a 64-bit float (an
+`int64` above 2^53 would change) and has no type for bytes or time. Values map without loss:
+
+| Parquet (logical type) | JSON |
+| --- | --- |
+| null, at any level | `null` (an empty string, list or map stays `""`, `[]`) |
+| `BOOLEAN` | `true` / `false` |
+| `INT32`, `INT64`, `INT(8..64, signed)` | number, exact |
+| `INT(8..64, unsigned)` | number, exact (up to 18446744073709551615) |
+| `FLOAT`, `DOUBLE`, `FLOAT16` | number, shortest form that reads back to the same value; NaN and the infinities as `"NaN"`, `"Infinity"`, `"-Infinity"` |
+| `DECIMAL(p, s)` (any physical type) | string with the exact value and `s` digits after the point, `"-1.23"` |
+| `STRING`, `ENUM`, `JSON` | string; a value that is not valid UTF-8 fails the object |
+| `BYTE_ARRAY`, `FIXED_LEN_BYTE_ARRAY` without a text type, `INTERVAL` | string, standard base64 |
+| `UUID` | string, `8-4-4-4-12` hex |
+| `DATE` | string, `YYYY-MM-DD` |
+| `TIME(MILLIS/MICROS/NANOS)` | string, `HH:MM:SS` plus 3, 6 or 9 fraction digits (the unit's precision, always written) |
+| `TIMESTAMP(isAdjustedToUTC=true, unit)` | string, `YYYY-MM-DDTHH:MM:SS` plus the unit's fraction digits and `Z` |
+| `TIMESTAMP(isAdjustedToUTC=false, unit)` | the same without `Z` (a local date-time, not an instant) |
+| `INT96` (legacy timestamp) | as `TIMESTAMP(true, NANOS)`; a value outside 1677 to 2262 fails the object |
+| `LIST` | array, items in order |
+| `MAP` | array of `{"key": k, "value": v}` in file order (a map's keys can be non-strings or repeat, which a JSON object cannot hold) |
+| group (struct) | object, fields in schema order |
+
+A date, time or timestamp outside the years 0000 to 9999, a time of day outside 00:00 to 24:00, two fields of one
+group with the same name, nesting deeper than 64 levels, and any other type (an Arrow duration or interval restored
+from a file's stored Arrow schema, a variant or geometry column) fail the object with `s3.reader.parquet_failed`:
+nothing is coerced to fit.
+
+Parquet is checked before it is decoded, and never read in part:
+
+- a row group or column chunk that declares more than `reader.parquet.maxRowGroupBytes` (default 256 MiB, the largest
+  row group Amazon Security Lake accepts) uncompressed, or a page whose header declares more, fails the object before
+  anything is allocated for it; decoding one row group may allocate at most twice the bound, and more fails the object;
+- a column chunk in a codec the library does not read (LZO, and LZ4 in the deprecated Hadoop framing) fails the
+  object; UNCOMPRESSED, SNAPPY, GZIP, BROTLI, ZSTD and LZ4_RAW are read;
+- a column chunk that declares fewer values than its row group has rows, or decodes to another number of values than
+  the row group has rows, fails the object (it is never padded with nulls or cut);
+- any decoding error, and any panic inside the library, fails the object.
+
+Every Parquet failure names the row group (or the file's metadata) and the column. A row is one record, so the record
+index is the row number in the file; positions resume after the last acknowledged row, inside a row group too.
 
 A split record's key is `<object key>#<index>`, so records of one object do not collapse on a destination that upserts
 by key. Its metadata adds `s3.key` (the object key), `s3.reader.index` (from 0) and `s3.reader.records` (the number of
@@ -260,8 +301,10 @@ never skips a record and, for records acknowledged before the restart, never del
 
 An object is decoded to its end before its first record is emitted. An object that does not decode (a line that is
 not JSON, a truncated gzip stream, a CloudTrail file of another shape, a record larger than `reader.maxRecordBytes`)
-stops the source with `s3.reader.<format>_failed` (`jsonl`, `cloudtrail`, `gzip` or `object`), naming the record index, the byte offset where decoding stopped (in the decompressed stream with
-`gzip`, plus the offset in the stored object) and the object by key hash and version id. None of the object's records
+stops the source with `s3.reader.<format>_failed` (`jsonl`, `cloudtrail`, `parquet`, `gzip` or `object`), naming the
+record index, the byte offset where decoding stopped (in the decompressed stream with `gzip`, plus the offset in the
+stored object; for Parquet the offset of the row group, plus the row group and the column) and the object by key hash
+and version id. None of the object's records
 are emitted, and none of a partial object is ever passed on as complete. The source does not skip the object: Conduit
 has no source-side dead-letter queue yet, so the object can only go to a DLQ once the engine supports one. Fix or
 remove the object (a `prefix` that leaves it out, or delete it) and restart the pipeline.
@@ -309,7 +352,9 @@ Worst case at the default settings (`cdc.maxEarlyObjects` 16384, `cdc.maxTracked
 more than 16384 new objects arrive within `lookbackPeriod`; snapshot positions are a few hundred bytes plus the
 tracked uploads. On a busy bucket with objects that hold many records, lower `cdc.maxEarlyObjects` (positions shrink
 by 20 bytes per entry) or bound the records in flight. A reader buffers at most about `reader.maxRecordBytes` of
-decompressed input beyond the record it returns.
+decompressed input beyond the record it returns; the Parquet reader holds one decoded row group, bounded by
+`reader.parquet.maxRowGroupBytes`. An object is decoded once to check it and once to emit it, so a Parquet object costs
+two decodes.
 
 Rollback: a position inside an object has a new format (v3). An older connector refuses it at `Open` with
 `s3.source.position_invalid` instead of skipping the rest of the object; positions of an object's last record, and
@@ -712,17 +757,18 @@ pipelines:
           # Required: no
           prefix: ""
           # Decompression applied to an object before reader.format: none (the
-          # default) or gzip. gzip works with object, jsonl and cloudtrail. A
-          # corrupt or truncated gzip stream stops the source with the error
-          # code s3.reader.gzip_failed.
+          # default) or gzip. gzip works with object, jsonl and cloudtrail, not
+          # with parquet (refused with s3.source.config_invalid). A corrupt or
+          # truncated gzip stream stops the source with the error code
+          # s3.reader.gzip_failed.
           # Type: string
           # Required: no
           reader.compression: "none"
           # How an object is split into records. object (the default) emits the
           # whole object as one record, as before. jsonl emits one record per
           # line holding a JSON value. cloudtrail emits one record per element
-          # of a CloudTrail log file's Records array. parquet is not supported
-          # yet and is refused with the error code s3.source.config_invalid. An
+          # of a CloudTrail log file's Records array. parquet emits one record
+          # per row, as a JSON object (the value mapping is in the README). An
           # object that does not decode to its end stops the source with the
           # error code s3.reader.<format>_failed, naming the record index and
           # the byte offset; none of its records are emitted.
@@ -736,6 +782,16 @@ pipelines:
           # Type: int
           # Required: no
           reader.maxRecordBytes: "67108864"
+          # The memory bound of the parquet reader, in bytes. A row group or
+          # column chunk that declares more than this uncompressed, or a page
+          # whose header declares more, fails the object with
+          # s3.reader.parquet_failed before anything is allocated for it, and
+          # decoding one row group may allocate at most twice this. The default,
+          # 256 MiB, is the largest row group Amazon Security Lake accepts. 0 is
+          # the default.
+          # Type: int
+          # Required: no
+          reader.parquet.maxRowGroupBytes: "268435456"
           # Maximum delay before an incomplete batch is read from the source. 0
           # returns what is already queued without waiting.
           # Type: duration

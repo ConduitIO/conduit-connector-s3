@@ -26,7 +26,7 @@ import (
 )
 
 func cfg(format, compression string) Config {
-	return Config{Format: format, Compression: compression, MaxRecordBytes: 1 << 20}
+	return Config{Format: format, Compression: compression, MaxRecordBytes: 1 << 20, MaxRowGroupBytes: 1 << 26}
 }
 
 // all decodes body to its end.
@@ -85,7 +85,9 @@ func TestConfig_Validate(t *testing.T) {
 		{cfg(FormatObject, CompressionGzip), true},
 		{cfg(FormatJSONL, CompressionGzip), true},
 		{cfg(FormatCloudTrail, CompressionGzip), true},
-		{cfg("parquet", CompressionNone), false},
+		{cfg(FormatParquet, CompressionNone), true},
+		{cfg(FormatParquet, CompressionGzip), false},
+		{Config{Format: FormatParquet, Compression: CompressionNone, MaxRecordBytes: 1}, false},
 		{cfg("csv", CompressionNone), false},
 		{cfg(FormatJSONL, "zstd"), false},
 		{Config{Format: FormatJSONL, Compression: CompressionNone}, false},

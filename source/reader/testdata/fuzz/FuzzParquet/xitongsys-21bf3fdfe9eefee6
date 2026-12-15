@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("PAR11\x01蟓0700000000000000\x15\x00\x00\x00PAR1")
