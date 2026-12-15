@@ -615,3 +615,88 @@ func TestDecimalString(t *testing.T) {
 		is.Equal(decimalString(big.NewInt(tc.v), tc.scale), tc.want)
 	}
 }
+
+// A short leaf nested inside a struct or a list must fail the object, not
+// produce a struct or list with a wrong or missing value.
+//
+//   - declared: the nested leaf's chunk declares fewer values than the row
+//     group has rows (every other chunk declares enough);
+//   - pages: every chunk declares enough, but the pages hold one row too
+//     few. The nested column comes first in the schema, so it is the column
+//     the reader checks first and must name.
+func TestParquet_ShortNestedLeafFails(t *testing.T) {
+	st := arrow.Field{Name: "st", Type: arrow.StructOf(
+		arrow.Field{Name: "a", Type: arrow.PrimitiveTypes.Int64, Nullable: true},
+		arrow.Field{Name: "b", Type: arrow.BinaryTypes.String, Nullable: true},
+	), Nullable: true}
+	l := arrow.Field{Name: "l", Type: arrow.ListOf(arrow.PrimitiveTypes.Int32), Nullable: true}
+	id := arrow.Field{Name: "id", Type: arrow.PrimitiveTypes.Int64}
+	fileWith := func(t *testing.T, fields ...arrow.Field) []byte {
+		sc := arrow.NewSchema(fields, nil)
+		rec := build(t, sc, func(b *array.RecordBuilder) {
+			for i := 0; i < 3; i++ {
+				for j, f := range fields {
+					switch f.Name {
+					case "id":
+						b.Field(j).(*array.Int64Builder).Append(int64(i))
+					case "st":
+						sb := b.Field(j).(*array.StructBuilder)
+						sb.Append(true)
+						sb.FieldBuilder(0).(*array.Int64Builder).Append(int64(10 * i))
+						sb.FieldBuilder(1).(*array.StringBuilder).Append(strings.Repeat("b", i+1))
+					case "l":
+						// at most one item per row, so the leaf holds one
+						// level entry per row
+						lb := b.Field(j).(*array.ListBuilder)
+						switch i {
+						case 0:
+							lb.Append(true)
+						case 1:
+							lb.Append(true)
+							lb.ValueBuilder().(*array.Int32Builder).Append(5)
+						default:
+							lb.AppendNull()
+						}
+					}
+				}
+			}
+		})
+		file := writeParquet(t, rec, 100, parquet.WithDictionaryDefault(false))
+		if got, err := all(t, pqCfg(), file); err != nil || len(got) != 3 {
+			t.Fatalf("the unmodified file must read: %v %v", got, err)
+		}
+		return file
+	}
+	// bump claims one more row; every leaf chunk but skip claims one more value.
+	bump := func(skip string) func(md *metadata.FileMetaData) {
+		return func(md *metadata.FileMetaData) {
+			md.NumRows++
+			md.RowGroups[0].NumRows++
+			for _, cc := range md.RowGroups[0].Columns {
+				if strings.Join(cc.MetaData.PathInSchema, ".") != skip {
+					cc.MetaData.NumValues++
+				}
+			}
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		fields []arrow.Field
+		skip   string
+		column string
+	}{
+		{"struct leaf, declared", []arrow.Field{id, st, l}, "st.b", "st.b"},
+		{"list leaf, declared", []arrow.Field{id, st, l}, "l.list.element", "l.list.element"},
+		{"struct, pages", []arrow.Field{st, id, l}, "", "st"},
+		{"list, pages", []arrow.Field{l, id, st}, "", "l"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			is := is.New(t)
+			got, err := all(t, pqCfg(), rewriteFooter(t, fileWith(t, tc.fields...), bump(tc.skip)))
+			re := parquetErr(t, err)
+			is.Equal(len(got), 0) // no row at all, so no struct or list with a wrong value
+			is.Equal(re.RowGroup, 0)
+			is.Equal(re.Column, tc.column)
+		})
+	}
+}
