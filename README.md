@@ -436,9 +436,18 @@ Intake:
 
 Positions of notification mode have a new format (v4). Listing mode refuses one with
 `s3.source.mode_switch_unsupported`; a connector older than this one refuses it with `s3.source.position_invalid`.
-Switching a listing pipeline to notification mode will start from its change capture position (the watermark at
-its settled cut, held below every tracked multipart upload); a listing snapshot in progress is refused with
+Switching a listing pipeline to notification mode starts from its change capture position (the watermark at its
+settled cut, held below every tracked multipart upload); a listing snapshot in progress is refused with
 `s3.notification.mode_switch_mid_snapshot`, and a v0.9.x position with `s3.source.mode_switch_unsupported`.
+
+**The switch inherits listing mode's gap.** Listing mode is best effort, bounded by `lookbackPeriod` (see _Change
+Data Capture (CDC)_ above): an object that becomes visible in a listing more than `lookbackPeriod` after its
+`LastModified` can be missed. Notification mode takes over at the listing pipeline's cut, and reconciliation lists
+only from W minus `reconcile.margin`. So an object written before the switch that listing mode missed this way
+stays missed after the switch, unless a notification for it is still in the queue. Only a reset to a new snapshot
+(a pipeline with no position, `notifications.start: snapshot`) delivers it. The listing gap is assumption A1 of the
+exact-resume design (ConduitIO/conduit `docs/design-documents/20261015-s3-source-exact-resume.md`, decided
+2026-10-15).
 
 ### Record Keys
 

@@ -91,8 +91,10 @@ install-tools:
 
 # test-chaos runs the SIGKILL chaos tests (test/chaos) against MinIO and
 # ElasticMQ (an SQS-compatible queue, for notification mode) with a
-# pinned Conduit release binary. Set CONDUIT_BIN to it; the CI workflow
-# chaos.yml downloads and verifies the release.
+# pinned Conduit release binary. Set CONDUIT_BIN to it, and
+# CONDUIT_BIN_ARCHV2 to a release with --preview.pipeline-arch-v2 (v0.22.3)
+# for the notification test's arch-v2 run; the CI workflow chaos.yml
+# downloads and verifies both releases.
 .PHONY: test-chaos
 test-chaos:
 	docker compose -f test/docker-compose.yml up -d --wait

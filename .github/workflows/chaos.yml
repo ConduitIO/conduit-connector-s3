@@ -14,6 +14,9 @@ on:
 
 env:
   CONDUIT_VERSION: v0.20.0
+  # A release with the arch-v2 preview engine, for the notification-mode
+  # chaos test's arch-v2 run.
+  CONDUIT_ARCHV2_VERSION: v0.22.3
 
 jobs:
   sigkill:
@@ -37,6 +40,12 @@ jobs:
           grep -E ' conduit_[^ ]+_Linux_x86_64\.tar\.gz$' checksums.txt | sha256sum -c -
           tar xzf ./*Linux_x86_64.tar.gz conduit
           echo "CONDUIT_BIN=$RUNNER_TEMP/conduit/conduit" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/conduit-v2"
+          cd "$RUNNER_TEMP/conduit-v2"
+          gh release download "$CONDUIT_ARCHV2_VERSION" -R ConduitIO/conduit -p '*Linux_x86_64.tar.gz' -p 'checksums.txt'
+          grep -E ' conduit_[^ ]+_Linux_x86_64\.tar\.gz$' checksums.txt | sha256sum -c -
+          tar xzf ./*Linux_x86_64.tar.gz conduit
+          echo "CONDUIT_BIN_ARCHV2=$RUNNER_TEMP/conduit-v2/conduit" >> "$GITHUB_ENV"
 
       - name: Start MinIO and ElasticMQ
         run: docker compose -f test/docker-compose.yml up -d --wait

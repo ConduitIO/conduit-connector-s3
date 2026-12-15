@@ -31,6 +31,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -42,6 +44,10 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
 	sqstypes "github.com/aws/aws-sdk-go-v2/service/sqs/types"
 )
+
+// envConduitBinV2 is a Conduit release that runs pipelines on the arch-v2
+// engine (--preview.pipeline-arch-v2), for the arch-v2 run.
+const envConduitBinV2 = "CONDUIT_BIN_ARCHV2"
 
 // envSQS is the endpoint of the SQS-compatible queue (ElasticMQ in
 // test/docker-compose.yml).
@@ -60,9 +66,10 @@ const testVisibility = 10
 // land while a pass's records are partly written and while messages are in
 // flight. It checks:
 //
-//   - Invariant 1: at every kill, each notified object not yet completely in
-//     the output still has its message in the queue (no delete before every
-//     record is durable).
+//   - Invariant 1: at every kill, each message naming a notified object not
+//     yet completely in the output is still in the queue (no delete before
+//     every record is durable). Each wave's notified objects share one
+//     message.
 //   - Invariant 2 and 3: after a final run every line of every object is in
 //     the output at least once, so a watermark committed before the kill never
 //     passed an object that was not delivered, and a pass repeated after a
@@ -70,8 +77,44 @@ const testVisibility = 10
 //   - Every message is deleted in the end, including the one naming an object
 //     with no records.
 //
+// The router between Conduit and the queue also checks invariant 1 directly:
+// when the source deletes a message, every object it names must already be
+// completely in the output.
+//
 // It fails if no kill landed mid-pass or with a message in flight.
-func TestNotification_SIGKILL_MidPassAndInFlight(t *testing.T) { //nolint:gocyclo // one scenario read top to bottom
+//
+// Runs:
+//
+//   - classic engine, reconcile.margin 0: no margin hides a watermark
+//     committed too early (a mutant that commits W when the pass is queued
+//     fails this run);
+//   - classic engine, the shipped default margin (5m);
+//   - arch-v2 engine (CONDUIT_BIN_ARCHV2 with --preview.pipeline-arch-v2),
+//     default margin.
+func TestNotification_SIGKILL_MidPassAndInFlight(t *testing.T) {
+	v2 := os.Getenv(envConduitBinV2)
+	if v2 == "" {
+		t.Fatalf("%s must be set (see `make test-chaos`)", envConduitBinV2)
+	}
+	for _, r := range []notifRun{
+		{name: "classic/margin=0s", margin: "0s"},
+		{name: "classic/margin=5m", margin: "5m"},
+		{name: "arch-v2/margin=5m", margin: "5m", bin: v2, args: []string{"--preview.pipeline-arch-v2"}, allowDirs: true},
+	} {
+		t.Run(r.name, func(t *testing.T) { runNotificationChaos(t, r) })
+	}
+}
+
+type notifRun struct {
+	name, margin string
+	bin          string // empty: CONDUIT_BIN
+	args         []string
+	// allowDirs passes the test directory as --connectors.file.allowed-dirs
+	// (newer releases refuse a file destination path outside it).
+	allowDirs bool
+}
+
+func runNotificationChaos(t *testing.T, r notifRun) { //nolint:gocyclo // one scenario read top to bottom
 	const (
 		waves   = 5
 		perWave = 5 // two notified, three lost
@@ -93,6 +136,17 @@ func TestNotification_SIGKILL_MidPassAndInFlight(t *testing.T) { //nolint:gocycl
 	t.Logf("kill schedule seed %d (%s to replay)", seed, envSeed)
 
 	h := newHarness(t)
+	if r.bin != "" {
+		h.bin = r.bin
+	}
+	h.extraArgs = append([]string(nil), r.args...)
+	if r.allowDirs {
+		resolved, err := filepath.EvalSymlinks(h.dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.extraArgs = append(h.extraArgs, "--connectors.file.allowed-dirs", h.dir, "--connectors.file.allowed-dirs", resolved)
+	}
 	ctx := context.Background()
 	if _, err := h.client.PutBucketVersioning(ctx, &s3.PutBucketVersioningInput{Bucket: aws.String(h.bucket),
 		VersioningConfiguration: &types.VersioningConfiguration{Status: types.BucketVersioningStatusEnabled}}); err != nil {
@@ -117,62 +171,23 @@ func TestNotification_SIGKILL_MidPassAndInFlight(t *testing.T) { //nolint:gocycl
 	t.Cleanup(func() {
 		_, _ = q.DeleteQueue(context.Background(), &sqs.DeleteQueueInput{QueueUrl: aws.String(queueURL)})
 	})
-	endpoint := startRouter(t, h.endpoint, sqsEndpoint)
-
 	out := filepath.Join(h.dir, "out.jsonl")
-	h.writeNotificationPipeline(out, endpoint, queueURL)
-
 	type object struct {
 		key      string
 		first    int  // first line number
 		lines    int  // 0 for the empty object
 		notified bool // a message names it
+		wave     int  // the wave, and so the message, it belongs to
 	}
-	var objs []object
-	next := 1
-	put := func(o object) object {
-		var b bytes.Buffer
-		for i := 0; i < o.lines; i++ {
-			fmt.Fprintf(&b, "{\"n\":%d}\n", o.first+i)
-		}
-		po, err := h.client.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(h.bucket), Key: aws.String(o.key), Body: bytes.NewReader(b.Bytes())})
-		if err != nil {
-			t.Fatalf("put %s: %v", o.key, err)
-		}
-		if o.notified {
-			body := fmt.Sprintf(`{"Records":[{"eventSource":"aws:s3","eventName":"ObjectCreated:Put","eventTime":%q,"s3":{"bucket":{"name":%q},"object":{"key":%q,"eTag":%q,"versionId":%q,"sequencer":"00"}}}]}`,
-				time.Now().UTC().Format(time.RFC3339Nano), h.bucket, url.QueryEscape(o.key), strings.Trim(aws.ToString(po.ETag), `"`), aws.ToString(po.VersionId))
-			if _, err := q.SendMessage(ctx, &sqs.SendMessageInput{QueueUrl: aws.String(queueURL), MessageBody: aws.String(body)}); err != nil {
-				t.Fatalf("send: %v", err)
-			}
-		}
-		return o
-	}
-	wave := func(w int) {
-		for i := 0; i < perWave; i++ {
-			o := object{key: fmt.Sprintf("in/w%d-o%d.jsonl", w, i), first: next, lines: perObj, notified: i < 2}
-			next += perObj
-			objs = append(objs, put(o))
-		}
-		if w == 0 {
-			objs = append(objs, put(object{key: "in/w0-empty.jsonl", notified: true}))
-		}
-	}
-	inFlight := func() int { // messages still in the queue, visible or not
-		a, err := q.GetQueueAttributes(ctx, &sqs.GetQueueAttributesInput{QueueUrl: aws.String(queueURL),
-			AttributeNames: []sqstypes.QueueAttributeName{sqstypes.QueueAttributeNameApproximateNumberOfMessages, sqstypes.QueueAttributeNameApproximateNumberOfMessagesNotVisible}})
-		if err != nil {
-			t.Fatalf("queue attributes: %v", err)
-		}
-		n := 0
-		for _, k := range []sqstypes.QueueAttributeName{sqstypes.QueueAttributeNameApproximateNumberOfMessages, sqstypes.QueueAttributeNameApproximateNumberOfMessagesNotVisible} {
-			v, _ := strconv.Atoi(a.Attributes[string(k)])
-			n += v
-		}
-		return n
-	}
+	var (
+		mu   sync.Mutex // objs is read by the router's delete check
+		objs []object
+	)
+	readOut := func() []int { return readFileLines(t, out) }
 	// per object: how many of its lines are in the output
 	coverageOf := func(got []int) map[int]int {
+		mu.Lock()
+		defer mu.Unlock()
 		seen := map[int]bool{}
 		cov := map[int]int{}
 		for _, n := range got {
@@ -189,7 +204,96 @@ func TestNotification_SIGKILL_MidPassAndInFlight(t *testing.T) { //nolint:gocycl
 		}
 		return cov
 	}
-	readOut := func() []int { return readFileLines(t, out) }
+	// Invariant 1, checked at the delete itself: every object the deleted
+	// message names is completely in the output.
+	var (
+		deletes    atomic.Int64
+		violations []string
+	)
+	onDelete := func(body string) {
+		deletes.Add(1)
+		keys, err := messageKeys(body)
+		if err != nil {
+			mu.Lock()
+			violations = append(violations, fmt.Sprintf("a deleted message the test cannot parse: %v", err))
+			mu.Unlock()
+			return
+		}
+		cov := coverageOf(readOut())
+		mu.Lock()
+		defer mu.Unlock()
+		for _, k := range keys {
+			found := false
+			for i, o := range objs {
+				if o.key != k {
+					continue
+				}
+				found = true
+				if cov[i] < o.lines {
+					violations = append(violations, fmt.Sprintf("invariant 1: the message for %s was deleted with %d of its %d lines in the output", k, cov[i], o.lines))
+				}
+			}
+			if !found {
+				violations = append(violations, fmt.Sprintf("a deleted message names %s, which the test did not write", k))
+			}
+		}
+	}
+	endpoint := startRouter(t, h.endpoint, sqsEndpoint, onDelete)
+	h.writeNotificationPipeline(out, endpoint, queueURL, r.margin)
+
+	next := 1
+	// put writes the object and returns its event record if it is notified.
+	put := func(o object) string {
+		mu.Lock()
+		objs = append(objs, o) // before the message, so the delete check knows it
+		mu.Unlock()
+		var b bytes.Buffer
+		for i := 0; i < o.lines; i++ {
+			fmt.Fprintf(&b, "{\"n\":%d}\n", o.first+i)
+		}
+		po, err := h.client.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(h.bucket), Key: aws.String(o.key), Body: bytes.NewReader(b.Bytes())})
+		if err != nil {
+			t.Fatalf("put %s: %v", o.key, err)
+		}
+		if !o.notified {
+			return ""
+		}
+		return fmt.Sprintf(`{"eventSource":"aws:s3","eventName":"ObjectCreated:Put","eventTime":%q,"s3":{"bucket":{"name":%q},"object":{"key":%q,"eTag":%q,"versionId":%q,"sequencer":"00"}}}`,
+			time.Now().UTC().Format(time.RFC3339Nano), h.bucket, url.QueryEscape(o.key), strings.Trim(aws.ToString(po.ETag), `"`), aws.ToString(po.VersionId))
+	}
+	// One message per wave names both notified objects (and, in wave 0, an
+	// empty object last), so a delete before the final ack of a message with
+	// several objects is visible to the delete check.
+	wave := func(w int) {
+		var recs []string
+		for i := 0; i < perWave; i++ {
+			o := object{key: fmt.Sprintf("in/w%d-o%d.jsonl", w, i), first: next, lines: perObj, notified: i < 2, wave: w}
+			next += perObj
+			if r := put(o); r != "" {
+				recs = append(recs, r)
+			}
+		}
+		if w == 0 {
+			recs = append(recs, put(object{key: "in/w0-empty.jsonl", notified: true, wave: w}))
+		}
+		body := `{"Records":[` + strings.Join(recs, ",") + `]}`
+		if _, err := q.SendMessage(ctx, &sqs.SendMessageInput{QueueUrl: aws.String(queueURL), MessageBody: aws.String(body)}); err != nil {
+			t.Fatalf("send: %v", err)
+		}
+	}
+	inFlight := func() int { // messages still in the queue, visible or not
+		a, err := q.GetQueueAttributes(ctx, &sqs.GetQueueAttributesInput{QueueUrl: aws.String(queueURL),
+			AttributeNames: []sqstypes.QueueAttributeName{sqstypes.QueueAttributeNameApproximateNumberOfMessages, sqstypes.QueueAttributeNameApproximateNumberOfMessagesNotVisible}})
+		if err != nil {
+			t.Fatalf("queue attributes: %v", err)
+		}
+		n := 0
+		for _, k := range []sqstypes.QueueAttributeName{sqstypes.QueueAttributeNameApproximateNumberOfMessages, sqstypes.QueueAttributeNameApproximateNumberOfMessagesNotVisible} {
+			v, _ := strconv.Atoi(a.Attributes[string(k)])
+			n += v
+		}
+		return n
+	}
 
 	midPass, midMessage := 0, 0
 	// Even cycles aim the kill at a reconciliation pass, odd ones at a random
@@ -238,7 +342,7 @@ func TestNotification_SIGKILL_MidPassAndInFlight(t *testing.T) { //nolint:gocycl
 		h.kill(p)
 
 		cov := coverageOf(readOut())
-		incompleteNotified, partialLost, partialNotified := 0, 0, 0
+		incompleteMsgs, partialLost, partialNotified := map[int]bool{}, 0, 0
 		for i, o := range objs {
 			if !o.notified || o.lines == 0 {
 				if o.lines > 0 && cov[i] > 0 && cov[i] < o.lines {
@@ -247,17 +351,17 @@ func TestNotification_SIGKILL_MidPassAndInFlight(t *testing.T) { //nolint:gocycl
 				continue
 			}
 			if cov[i] < o.lines {
-				incompleteNotified++
+				incompleteMsgs[o.wave] = true
 				if cov[i] > 0 {
 					partialNotified++
 				}
 			}
 		}
 		left := inFlight()
-		// Invariant 1: a notified object not completely written keeps its
-		// message (one message per notified object).
-		if left < incompleteNotified {
-			t.Errorf("invariant 1: after kill %d, %d notified objects are incomplete but only %d messages are left in the queue", w, incompleteNotified, left)
+		// Invariant 1: a message with a notified object not completely
+		// written stays in the queue (one message per wave).
+		if left < len(incompleteMsgs) {
+			t.Errorf("invariant 1: after kill %d, %d messages name incomplete objects but only %d are left in the queue", w, len(incompleteMsgs), left)
 		}
 		if partialLost > 0 {
 			midPass++
@@ -298,10 +402,19 @@ func TestNotification_SIGKILL_MidPassAndInFlight(t *testing.T) { //nolint:gocycl
 		}
 		t.Errorf("invariant 3: %d of %d lines are in the output after the final run", seen, total)
 	}
+	mu.Lock()
+	for _, v := range violations {
+		t.Error(v)
+	}
+	mu.Unlock()
+	if deletes.Load() == 0 {
+		t.Errorf("the router saw no DeleteMessage: the delete check checked nothing")
+	}
 	if left := inFlight(); left != 0 {
 		t.Errorf("%d messages are still in the queue after the final run (the empty object's message among them?)", left)
 	}
-	t.Logf("summary: %d lines, %d written (%d duplicates); %d kills mid-pass, %d with messages in flight", total, len(got), len(got)-distinct(got), midPass, midMessage)
+	t.Logf("summary: %d lines, %d written (%d duplicates); %d kills mid-pass, %d with messages in flight; %d deletes checked",
+		total, len(got), len(got)-distinct(got), midPass, midMessage, deletes.Load())
 	if midPass == 0 {
 		t.Errorf("no kill landed while a reconciliation pass's records were partly written")
 	}
@@ -310,12 +423,12 @@ func TestNotification_SIGKILL_MidPassAndInFlight(t *testing.T) { //nolint:gocycl
 	}
 }
 
-// writeNotificationPipeline writes the pipeline. reconcile.margin is 0:
-// MinIO lists what it stores at once, so no margin is needed for
-// correctness, and with none a watermark committed before the pass's records
-// are acked loses the pass's unacked objects for good (a margin would list
-// them again and hide that bug).
-func (h *harness) writeNotificationPipeline(out, endpoint, queueURL string) {
+// writeNotificationPipeline writes the pipeline. With reconcile.margin 0
+// (MinIO lists what it stores at once, so no margin is needed for
+// correctness), a watermark committed before the pass's records are acked
+// loses the pass's unacked objects for good; a margin lists them again and
+// hides that bug, which is why the margin-0 run exists.
+func (h *harness) writeNotificationPipeline(out, endpoint, queueURL, margin string) {
 	cfg := fmt.Sprintf(`version: "2.2"
 pipelines:
   - id: chaos-notifications
@@ -341,7 +454,7 @@ pipelines:
           notifications.routeCheck: "skip"
           reconcile.producer: "other"
           reconcile.interval: "3s"
-          reconcile.margin: "0s"
+          reconcile.margin: %q
           reconcile.settle: "2s"
       - id: dst
         type: destination
@@ -349,7 +462,7 @@ pipelines:
         settings:
           path: %q
           sdk.rate.perSecond: "1500"
-`, minioUser, minioSecret, h.bucket, endpoint, queueURL, out)
+`, minioUser, minioSecret, h.bucket, endpoint, queueURL, margin, out)
 	if err := os.WriteFile(filepath.Join(h.dir, "pipelines", "chaos.yaml"), []byte(cfg), 0o600); err != nil {
 		h.t.Fatal(err)
 	}
@@ -361,7 +474,32 @@ pipelines:
 // The Host header is kept, so MinIO's signature check still passes. SQS
 // visibility timeouts are cut to testVisibility (see there), and a missing
 // MessageRetentionPeriod is reported as SQS's default.
-func startRouter(t *testing.T, s3Endpoint, sqsEndpoint string) string {
+// messageKeys returns the object keys a direct S3 event body names.
+func messageKeys(body string) ([]string, error) {
+	var m struct {
+		Records []struct {
+			S3 struct {
+				Object struct {
+					Key string `json:"key"`
+				} `json:"object"`
+			} `json:"s3"`
+		}
+	}
+	if err := json.Unmarshal([]byte(body), &m); err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, r := range m.Records {
+		k, err := url.QueryUnescape(r.S3.Object.Key)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, k)
+	}
+	return out, nil
+}
+
+func startRouter(t *testing.T, s3Endpoint, sqsEndpoint string, onDelete func(body string)) string {
 	t.Helper()
 	s3u, err := url.Parse(s3Endpoint)
 	if err != nil {
@@ -371,18 +509,91 @@ func startRouter(t *testing.T, s3Endpoint, sqsEndpoint string) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s3p, sqp := httputil.NewSingleHostReverseProxy(s3u), httputil.NewSingleHostReverseProxy(squ)
-	// ElasticMQ does not report MessageRetentionPeriod, which the source
-	// requires (it checks downtime against it); report SQS's default.
-	sqp.ModifyResponse = func(resp *http.Response) error {
-		if resp.Request.Header.Get("X-Amz-Target") != "AmazonSQS.GetQueueAttributes" || resp.StatusCode != http.StatusOK {
-			return nil
+	rt := &router{s3: httputil.NewSingleHostReverseProxy(s3u), sqs: httputil.NewSingleHostReverseProxy(squ),
+		bodies: map[string]string{}, onDelete: onDelete}
+	rt.sqs.ModifyResponse = rt.modifyResponse
+	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{ReadHeaderTimeout: 10 * time.Second, Handler: rt}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+	return "http://" + ln.Addr().String()
+}
+
+type router struct {
+	s3, sqs  *httputil.ReverseProxy
+	onDelete func(body string)
+	mu       sync.Mutex
+	bodies   map[string]string // receipt handle -> message body
+}
+
+func (rt *router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	target := r.Header.Get("X-Amz-Target")
+	if !strings.HasPrefix(target, "AmazonSQS.") {
+		rt.s3.ServeHTTP(w, r)
+		return
+	}
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	var m map[string]any
+	if json.Unmarshal(body, &m) == nil {
+		if target == "AmazonSQS.DeleteMessage" {
+			rt.checkDelete(m)
 		}
-		b, err := io.ReadAll(resp.Body)
-		_ = resp.Body.Close()
-		if err != nil {
-			return err
+		if v, ok := m["VisibilityTimeout"].(float64); ok && v > testVisibility {
+			m["VisibilityTimeout"] = testVisibility
+			body, _ = json.Marshal(m)
 		}
+	}
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	r.ContentLength = int64(len(body))
+	r.Header.Set("Content-Length", strconv.Itoa(len(body)))
+	rt.sqs.ServeHTTP(w, r)
+}
+
+// checkDelete runs before the delete reaches the queue: the source has
+// decided to delete, so the message's objects must be durable by now.
+func (rt *router) checkDelete(req map[string]any) {
+	h, _ := req["ReceiptHandle"].(string)
+	rt.mu.Lock()
+	b, ok := rt.bodies[h]
+	rt.mu.Unlock()
+	if !ok {
+		b = "unknown receipt handle " + h
+	}
+	rt.onDelete(b)
+}
+
+// modifyResponse remembers every received message's body by receipt handle
+// (for checkDelete), and reports SQS's default MessageRetentionPeriod, which
+// ElasticMQ does not report and the source requires.
+func (rt *router) modifyResponse(resp *http.Response) error {
+	target := resp.Request.Header.Get("X-Amz-Target")
+	if (target != "AmazonSQS.GetQueueAttributes" && target != "AmazonSQS.ReceiveMessage") || resp.StatusCode != http.StatusOK {
+		return nil
+	}
+	b, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		return err
+	}
+	if target == "AmazonSQS.ReceiveMessage" {
+		var m struct {
+			Messages []struct{ ReceiptHandle, Body string }
+		}
+		if json.Unmarshal(b, &m) == nil {
+			rt.mu.Lock()
+			for _, msg := range m.Messages {
+				rt.bodies[msg.ReceiptHandle] = msg.Body
+			}
+			rt.mu.Unlock()
+		}
+	} else {
 		var m map[string]map[string]string
 		if json.Unmarshal(b, &m) == nil && m["Attributes"] != nil {
 			if _, ok := m["Attributes"]["MessageRetentionPeriod"]; !ok {
@@ -390,38 +601,9 @@ func startRouter(t *testing.T, s3Endpoint, sqsEndpoint string) string {
 				b, _ = json.Marshal(m)
 			}
 		}
-		resp.Body = io.NopCloser(bytes.NewReader(b))
-		resp.ContentLength = int64(len(b))
-		resp.Header.Set("Content-Length", strconv.Itoa(len(b)))
-		return nil
 	}
-	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	srv := &http.Server{ReadHeaderTimeout: 10 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !strings.HasPrefix(r.Header.Get("X-Amz-Target"), "AmazonSQS.") {
-			s3p.ServeHTTP(w, r)
-			return
-		}
-		body, err := io.ReadAll(r.Body)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		var m map[string]any
-		if json.Unmarshal(body, &m) == nil {
-			if v, ok := m["VisibilityTimeout"].(float64); ok && v > testVisibility {
-				m["VisibilityTimeout"] = testVisibility
-				body, _ = json.Marshal(m)
-			}
-		}
-		r.Body = io.NopCloser(bytes.NewReader(body))
-		r.ContentLength = int64(len(body))
-		r.Header.Set("Content-Length", strconv.Itoa(len(body)))
-		sqp.ServeHTTP(w, r)
-	})}
-	go func() { _ = srv.Serve(ln) }()
-	t.Cleanup(func() { _ = srv.Close() })
-	return "http://" + ln.Addr().String()
+	resp.Body = io.NopCloser(bytes.NewReader(b))
+	resp.ContentLength = int64(len(b))
+	resp.Header.Set("Content-Length", strconv.Itoa(len(b)))
+	return nil
 }
