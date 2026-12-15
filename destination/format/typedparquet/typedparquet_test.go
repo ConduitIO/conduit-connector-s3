@@ -320,7 +320,7 @@ func TestProperty_RoundTrip(t *testing.T) {
 				recs[i].Operation, recs[i].Payload.After = opencdc.OperationDelete, opencdc.RawData{}
 				continue
 			}
-			w, err := normalize(s.payload, decoded, ColPayload)
+			w, err := s.payload.Normalize(decoded)
 			if err != nil {
 				rt.Fatalf("a decoded value is refused: %v (schema %s, decoded %#v)", err, txt, decoded)
 			}
@@ -510,21 +510,40 @@ func TestCheck_RefusesMismatchAllKinds(t *testing.T) {
 	if err := s.Check(rec(good())); err != nil {
 		t.Fatalf("valid record refused: %v", err)
 	}
+	// a JSON number that float64 holds exactly is accepted, at its value
+	for _, n := range []string{"9007199254740992", "0.5", "-0.25", "1e3", "0", "-0"} {
+		p := good()
+		p["d"] = json.Number(n)
+		if err := s.Check(rec(p)); err != nil {
+			t.Fatalf("exact %s refused: %v", n, err)
+		}
+	}
+	exact := good()
+	exact["f"] = json.Number("16777216")
+	if err := s.Check(rec(exact)); err != nil {
+		t.Fatalf("exact float32 refused: %v", err)
+	}
 	for _, tc := range []struct {
 		field string
 		val   any
 	}{
-		{"f", 0.1},                                           // float64 not exact as float32
-		{"d", int64(1<<53 + 1)},                              // integer not exact as float64
-		{"e", "B"},                                           // not a symbol
-		{"x", []byte{1, 2, 3}},                               // wrong fixed size
-		{"day", time.Unix(86400+1, 0).UTC()},                 // a date with a time of day
-		{"tms", 25 * time.Hour},                              // not a time of day
-		{"tms", 1500 * time.Microsecond},                     // finer than millis
-		{"tus", 1500 * time.Nanosecond},                      // finer than micros
-		{"tns", time.Date(3000, 1, 1, 0, 0, 0, 0, time.UTC)}, // outside the int64 nanosecond range
-		{"dec", big.NewRat(1255, 100)},                       // more fraction digits than the scale
-		{"dec", big.NewRat(10000, 1)},                        // more digits than the precision
+		{"f", 0.1},                                                 // float64 not exact as float32
+		{"d", int64(1<<53 + 1)},                                    // integer not exact as float64
+		{"e", "B"},                                                 // not a symbol
+		{"x", []byte{1, 2, 3}},                                     // wrong fixed size
+		{"day", time.Unix(86400+1, 0).UTC()},                       // a date with a time of day
+		{"tms", 25 * time.Hour},                                    // not a time of day
+		{"tms", 1500 * time.Microsecond},                           // finer than millis
+		{"tus", 1500 * time.Nanosecond},                            // finer than micros
+		{"tns", time.Date(3000, 1, 1, 0, 0, 0, 0, time.UTC)},       // outside the int64 nanosecond range
+		{"dec", big.NewRat(1255, 100)},                             // more fraction digits than the scale
+		{"dec", big.NewRat(10000, 1)},                              // more digits than the precision
+		{"d", json.Number("9007199254740993")},                     // 2^53+1: float64 would round it
+		{"d", json.Number("0.1000000000000000055511151231257827")}, // float64 would round it to 0.1
+		{"d", json.Number("0.1")},                                  // not exact in binary
+		{"d", json.Number("1e400")},                                // out of range
+		{"f", json.Number("16777217")},                             // 2^24+1: not exact in float32
+		{"f", json.Number("0.5000000001")},                         // not exact in float32
 	} {
 		p := good()
 		p[tc.field] = tc.val

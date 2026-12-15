@@ -16,9 +16,11 @@ package typedparquet
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"math/big"
 	"sort"
+	"strings"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
@@ -29,7 +31,6 @@ import (
 	"github.com/apache/arrow-go/v18/parquet/compress"
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
 	"github.com/conduitio/conduit-commons/opencdc"
-	"github.com/iskorotkov/avro/v2"
 )
 
 // Column names of an object. operation, position, key and metadata are the
@@ -42,39 +43,37 @@ const (
 	ColPayload   = "payload"
 )
 
-// Schema is a compiled payload schema: the Arrow schema of the objects of
-// records that carry it.
+// Schema is the envelope layout: the default layout's columns operation,
+// position, key and metadata, and a payload struct column built by Columns
+// from the record's payload schema.
 type Schema struct {
 	Subject string
 	Version int
-	payload *node
+	payload *Columns
 	arrow   *arrow.Schema
 }
 
 // Compile maps an Avro payload schema to the object schema. The root must
 // be a record.
 func Compile(subject string, version int, avroText []byte) (*Schema, error) {
-	as, err := avro.Parse(string(avroText))
+	cols, err := CompileColumns(ColPayload, avroText)
 	if err != nil {
-		return nil, refuse(CodeSchemaUnsupported, ColPayload, "the payload schema %s:%d is not valid Avro: %v", subject, version, err)
-	}
-	if _, ok := as.(*avro.RecordSchema); !ok {
-		return nil, refuse(CodeSchemaUnsupported, ColPayload, "the payload schema %s:%d is a %s, not a record", subject, version, as.Type())
-	}
-	n, err := compile(as, ColPayload, map[string]bool{})
-	if err != nil {
+		var e *Error
+		if errors.As(err, &e) && e.Path == ColPayload && strings.HasPrefix(e.Rule, "the schema ") {
+			e.Rule = fmt.Sprintf("the payload schema %s:%d%s", subject, version, strings.TrimPrefix(e.Rule, "the schema"))
+		}
 		return nil, err
 	}
-	n.nullable = true // a delete has no payload
 	meta := arrow.MapOf(arrow.BinaryTypes.String, arrow.BinaryTypes.String)
 	sch := arrow.NewSchema([]arrow.Field{
 		{Name: ColOperation, Type: arrow.BinaryTypes.String},
 		{Name: ColPosition, Type: arrow.BinaryTypes.Binary},
 		{Name: ColKey, Type: arrow.BinaryTypes.Binary, Nullable: true},
 		{Name: ColMetadata, Type: meta},
-		{Name: ColPayload, Type: n.typ, Nullable: true},
+		// a delete has no payload
+		{Name: ColPayload, Type: arrow.StructOf(cols.Fields()...), Nullable: true},
 	}, nil)
-	return &Schema{Subject: subject, Version: version, payload: n, arrow: sch}, nil
+	return &Schema{Subject: subject, Version: version, payload: cols, arrow: sch}, nil
 }
 
 // Arrow returns the Arrow schema of the objects.
@@ -86,7 +85,7 @@ type row struct {
 	position []byte
 	key      []byte
 	metadata map[string]string
-	payload  any
+	payload  map[string]any // nil: no payload
 }
 
 // Check refuses a record whose payload does not fit the schema exactly.
@@ -111,7 +110,7 @@ func (s *Schema) row(r opencdc.Record) (row, error) {
 				"the payload is raw bytes; typed Parquet needs the payload decoded with its schema (keep sdk.schema.extract.payload.enabled on, the default)")
 		}
 	case opencdc.StructuredData:
-		v, err := normalize(s.payload, map[string]any(p), ColPayload)
+		v, err := s.payload.Normalize(p)
 		if err != nil {
 			return row{}, err
 		}
@@ -149,12 +148,7 @@ func (c Codec) compression() (compress.Compression, error) {
 
 // Encode writes records, all of which must pass Check, as one Parquet object.
 func (s *Schema) Encode(records []opencdc.Record, c Codec) ([]byte, error) {
-	codec, err := c.compression()
-	if err != nil {
-		return nil, err
-	}
-	mem := memory.NewGoAllocator()
-	b := array.NewRecordBuilder(mem, s.arrow)
+	b := array.NewRecordBuilder(memory.NewGoAllocator(), s.arrow)
 	defer b.Release()
 	for _, r := range records {
 		rw, err := s.row(r)
@@ -179,16 +173,32 @@ func (s *Schema) Encode(records []opencdc.Record, c Codec) ([]byte, error) {
 			mb.KeyBuilder().(*array.StringBuilder).Append(k)               //nolint:forcetypeassert // see above
 			mb.ItemBuilder().(*array.StringBuilder).Append(rw.metadata[k]) //nolint:forcetypeassert // see above
 		}
-		if err := appendValue(b.Field(4), s.payload, rw.payload); err != nil {
+		pb := b.Field(4).(*array.StructBuilder) //nolint:forcetypeassert // see above
+		if rw.payload == nil {
+			pb.AppendNull()
+			continue
+		}
+		pb.Append(true)
+		if err := s.payload.Append(StructFieldBuilders(pb), rw.payload); err != nil {
 			return nil, err
 		}
 	}
 	rec := b.NewRecordBatch()
 	defer rec.Release()
+	return WriteParquet(s.arrow, rec, c)
+}
 
+// WriteParquet writes one record batch as a Parquet object with codec c. The
+// Arrow schema is stored in the file, so readers get the exact Arrow types
+// back (time zones, decimal precision).
+func WriteParquet(sch *arrow.Schema, rec arrow.RecordBatch, c Codec) ([]byte, error) {
+	codec, err := c.compression()
+	if err != nil {
+		return nil, err
+	}
 	var buf bytes.Buffer
 	props := parquet.NewWriterProperties(parquet.WithCompression(codec), parquet.WithCreatedBy("conduit-connector-s3"))
-	w, err := pqarrow.NewFileWriter(s.arrow, &buf, props, pqarrow.NewArrowWriterProperties(pqarrow.WithStoreSchema()))
+	w, err := pqarrow.NewFileWriter(sch, &buf, props, pqarrow.NewArrowWriterProperties(pqarrow.WithStoreSchema()))
 	if err != nil {
 		return nil, fmt.Errorf("parquet writer: %w", err)
 	}

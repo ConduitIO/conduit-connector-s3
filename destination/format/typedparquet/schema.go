@@ -56,6 +56,14 @@ func refuse(code, path, format string, args ...any) *Error {
 	return &Error{Code: code, Path: path, Rule: fmt.Sprintf(format, args...)}
 }
 
+// joinPath appends a field to a column path; the top level has no prefix.
+func joinPath(path, name string) string {
+	if path == "" {
+		return name
+	}
+	return path + "." + name
+}
+
 // maxDepth is the deepest nesting of records, lists and maps compiled.
 const maxDepth = 64
 
@@ -159,7 +167,7 @@ func compile(s avro.Schema, path string, stack map[string]bool) (*node, error) {
 		n := &node{kind: kStruct, byName: map[string]*field{}, names: map[string]bool{name: true, t.Name(): true}}
 		afs := make([]arrow.Field, 0, len(t.Fields()))
 		for _, f := range t.Fields() {
-			c, err := compile(f.Type(), path+"."+f.Name(), stack)
+			c, err := compile(f.Type(), joinPath(path, f.Name()), stack)
 			if err != nil {
 				return nil, err
 			}

@@ -16,6 +16,7 @@ package typedparquet
 
 import (
 	"bytes"
+	"errors"
 	"flag"
 	"math/big"
 	"os"
@@ -23,6 +24,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/conduitio/conduit-commons/opencdc"
 )
 
@@ -81,5 +85,41 @@ func TestEncode_GoldenBytes(t *testing.T) {
 		if !bytes.Equal(got, want) {
 			t.Fatalf("%s: typed output changed (%d bytes, want %d)", c, len(got), len(want))
 		}
+	}
+}
+
+// TestColumns_TopLevel writes a schema's fields as top-level columns, the
+// way a layout without the envelope does, with the same builder the envelope
+// uses for its payload.
+func TestColumns_TopLevel(t *testing.T) {
+	cols, err := CompileColumns("", []byte(goldenSchema))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sch := arrow.NewSchema(cols.Fields(), nil)
+	b := array.NewRecordBuilder(memory.NewGoAllocator(), sch)
+	defer b.Release()
+	row, err := cols.Normalize(goldenRecords()[0].Payload.After.(opencdc.StructuredData))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cols.Append(b.Fields(), row); err != nil {
+		t.Fatal(err)
+	}
+	rec := b.NewRecordBatch()
+	defer rec.Release()
+	out, err := WriteParquet(sch, rec, CodecZstd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, rows, codec := readBack(t, out)
+	if !sameColumns(got, sch) || codec != "ZSTD" || len(rows) != 1 || rows[0]["class_uid"] != int32(6003) {
+		t.Fatalf("schema %s, codec %s, rows %v", got, codec, rows)
+	}
+	// errors name top-level paths without a prefix
+	_, err = cols.Normalize(opencdc.StructuredData{"class_uid": "x"})
+	var e *Error
+	if !errors.As(err, &e) || e.Path != "class_uid" {
+		t.Fatalf("got %v", err)
 	}
 }

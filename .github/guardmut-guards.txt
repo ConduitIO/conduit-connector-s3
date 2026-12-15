@@ -26,6 +26,8 @@ typed-parquet-fixed-size
 typed-parquet-float32-exact
 typed-parquet-float64-exact
 typed-parquet-int32-range
+typed-parquet-json-number-exact
+typed-parquet-json-number-exact-float32
 typed-parquet-missing-field
 typed-parquet-needs-schema
 typed-parquet-null

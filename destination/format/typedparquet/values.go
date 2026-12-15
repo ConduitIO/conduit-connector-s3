@@ -66,6 +66,13 @@ func normalize(n *node, v any, path string) (any, error) {
 		switch f := v.(type) {
 		case float32:
 			return f, nil
+		case json.Number:
+			x, ok := exactFloat64(f)
+			// guard: typed-parquet-json-number-exact-float32 tests=TestCheck_RefusesMismatchAllKinds pkgs=./destination/format/typedparquet
+			if !ok || float64(float32(x)) != x {
+				return nil, refuse(CodeValueMismatch, path, "the number is not exactly representable as float32")
+			}
+			return float32(x), nil
 		case float64:
 			// guard: typed-parquet-float32-exact tests=TestCheck_RefusesMismatch|TestCheck_RefusesMismatchAllKinds pkgs=./destination/format/typedparquet
 			if float64(float32(f)) != f && !math.IsNaN(f) {
@@ -81,9 +88,12 @@ func normalize(n *node, v any, path string) (any, error) {
 		case float32:
 			return float64(f), nil
 		case json.Number:
-			x, err := strconv.ParseFloat(string(f), 64)
-			if err != nil {
-				return nil, refuse(CodeValueMismatch, path, "number out of the float64 range")
+			x, ok := exactFloat64(f)
+			// Invariant 6: a decimal literal that float64 cannot hold
+			// exactly (9007199254740993, 0.1) would be rounded.
+			// guard: typed-parquet-json-number-exact tests=TestCheck_RefusesMismatchAllKinds pkgs=./destination/format/typedparquet
+			if !ok {
+				return nil, refuse(CodeValueMismatch, path, "the number is not exactly representable as float64")
 			}
 			return x, nil
 		}
@@ -209,8 +219,9 @@ func normalize(n *node, v any, path string) (any, error) {
 
 // unwrapUnion removes the Avro JSON union wrapper {"TypeName": value} that the
 // Avro codec leaves on a named type (record, enum, fixed) inside a nullable
-// union in an array (conduit-commons v0.14.0 unwraps it elsewhere). For a
-// record whose own field has the type's name, the map is the record itself.
+// union in an array; conduit-commons v0.14.0 unwraps it elsewhere
+// (ConduitIO/conduit-commons#377). For a record whose own field has the
+// type's name, the map is the record itself. Remove once #377 is fixed.
 func unwrapUnion(n *node, v any) any {
 	if !n.nullable || n.names == nil {
 		return v
@@ -241,7 +252,7 @@ func normalizeStruct(n *node, v any, path string) (any, error) {
 		// guard: typed-parquet-extra-field tests=TestCheck_RefusesMismatch pkgs=./destination/format/typedparquet
 		if _, ok := n.byName[k]; !ok {
 			// Invariant 6: a field the schema does not have would be dropped.
-			return nil, refuse(CodeValueMismatch, path+"."+k, "the payload has a field the schema does not have")
+			return nil, refuse(CodeValueMismatch, joinPath(path, k), "the payload has a field the schema does not have")
 		}
 	}
 	out := make(map[string]any, len(n.fields))
@@ -249,9 +260,9 @@ func normalizeStruct(n *node, v any, path string) (any, error) {
 		v, present := m[f.name]
 		// guard: typed-parquet-missing-field tests=TestCheck_RefusesMismatch pkgs=./destination/format/typedparquet
 		if !present && !f.node.nullable {
-			return nil, refuse(CodeValueMismatch, path+"."+f.name, "a field that is not nullable is missing")
+			return nil, refuse(CodeValueMismatch, joinPath(path, f.name), "a field that is not nullable is missing")
 		}
-		x, err := normalize(f.node, v, path+"."+f.name)
+		x, err := normalize(f.node, v, joinPath(path, f.name))
 		if err != nil {
 			return nil, err
 		}
@@ -286,6 +297,25 @@ func timestampValue(u arrow.TimeUnit, t time.Time, path string) (any, error) {
 		return nil, refuse(CodeValueMismatch, path, "timestamp outside the range of the column's unit %s", u)
 	}
 	return arrow.Timestamp(sec*per + nsec/div), nil
+}
+
+// exactFloat64 returns the float64 of a JSON number literal when it holds
+// the literal's value exactly. strconv.ParseFloat rounds to the nearest
+// float64 without an error, so the result is compared with the literal as an
+// exact rational.
+func exactFloat64(n json.Number) (float64, bool) {
+	r, ok := new(big.Rat).SetString(string(n))
+	if !ok {
+		return 0, false
+	}
+	x, err := strconv.ParseFloat(string(n), 64)
+	if err != nil || math.IsInf(x, 0) || math.IsNaN(x) {
+		return 0, false
+	}
+	if new(big.Rat).SetFloat64(x).Cmp(r) != 0 {
+		return 0, false
+	}
+	return x, true
 }
 
 func mismatch(path string, v any, want string) *Error {
