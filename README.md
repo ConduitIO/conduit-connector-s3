@@ -231,9 +231,9 @@ By default every object is one record, as it always was. `reader.format` splits 
 stream. `parquet` with `gzip` is refused with `s3.source.config_invalid`: Parquet pages carry their own compression.
 
 **Parquet.** Files are read with Apache Arrow Go (`apache/arrow-go/v18/parquet`, through `pqarrow`), one row group at
-a time. Each row is one record whose payload is a JSON object. A JSON object, not `opencdc.StructuredData`, because
-structured data crosses the plugin protocol as a protobuf `Struct`, which holds every number as a 64-bit float (an
-`int64` above 2^53 would change) and has no type for bytes or time. Values map without loss:
+a time. Each row is one record whose payload is a JSON object, raw bytes like the `jsonl` and `cloudtrail` readers'
+records, so every reader's payload is JSON text and each Parquet type has one fixed text encoding that a destination
+or processor reads the same way whatever the source file. Values map without loss:
 
 | Parquet (logical type) | JSON |
 | --- | --- |
@@ -264,7 +264,10 @@ Parquet is checked before it is decoded, and never read in part:
 
 - a row group or column chunk that declares more than `reader.parquet.maxRowGroupBytes` (default 256 MiB, the largest
   row group Amazon Security Lake accepts) uncompressed, or a page whose header declares more, fails the object before
-  anything is allocated for it; decoding one row group may allocate at most twice the bound, and more fails the object;
+  anything is allocated for it; decoding one row group may allocate at most twice the bound, and more fails the object.
+  The bound does not cover Go-heap memory the library allocates outside its allocator, nor the Thrift metadata: the
+  footer is parsed with Thrift's default limits within the footer's length (at most the object's size), and each page
+  header within the library's 4 MiB page-header limit, neither by `reader.parquet.maxRowGroupBytes`;
 - a column chunk in a codec the library does not read (LZO, and LZ4 in the deprecated Hadoop framing) fails the
   object; UNCOMPRESSED, SNAPPY, GZIP, BROTLI, ZSTD and LZ4_RAW are read;
 - a column chunk that declares fewer values than its row group has rows, or decodes to another number of values than
