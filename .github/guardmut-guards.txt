@@ -12,7 +12,7 @@ empty-object-counts-as-done
 foreign-object-stops
 last-record-carries-object-position
 listing-refuses-notification-position
-mode-switch-holds-tracked-uploads
+mode-switch-requires-reset
 multipart-hold-off-refused
 notification-versioning-or-immutable
 notified-object-never-skipped

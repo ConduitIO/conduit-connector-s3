@@ -39,7 +39,9 @@ import (
 // snapshot (phase 's': the snapshot's cut, last key and tracked uploads, as
 // in SnapshotV2), then watches the queue (phase 'w'). Keeping the snapshot
 // phase inside v4 is what lets Open tell a notification-mode snapshot (to be
-// continued) from a listing-mode one (refused, ErrModeSwitchMidSnapshot).
+// continued) from a listing-mode one (refused, ErrModeSwitchMidSnapshot;
+// a listing change capture position is refused too,
+// ErrModeSwitchRequiresReset).
 //
 // The watching state is the committed reconciliation watermark W, the time
 // of the last successful receive, the record's origin (an SQS message, the
