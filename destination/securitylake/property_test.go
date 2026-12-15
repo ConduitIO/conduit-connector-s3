@@ -20,9 +20,11 @@ import (
 	"errors"
 	"reflect"
 	"strconv"
+	"sync/atomic"
 	"testing"
 
 	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/conduitio/conduit-commons/opencdc"
 	"pgregory.net/rapid"
 )
 
@@ -63,54 +65,102 @@ func jsonValue(depth int) *rapid.Generator[any] {
 	})
 }
 
-// Property (design 2b): decoding unmapped from the Parquet object returns
-// every source field the pack did not place, exactly: the stored string is the
-// canonical JSON of the source value, and decodes back to it.
+// unmappedEvent builds a raw OCSF event around an unmapped map, as a pack
+// would hand it over.
+func unmappedEvent(rt *rapid.T, unmapped map[string]any) opencdc.Record {
+	ev := authEvent()
+	ev["unmapped"] = unmapped
+	var body bytes.Buffer
+	enc := json.NewEncoder(&body)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(ev); err != nil {
+		rt.Fatal(err)
+	}
+	r := rec(nil)
+	r.Payload.After = rawData(body.Bytes())
+	return r
+}
+
+func unmappedGen() *rapid.Generator[map[string]any] {
+	return rapid.MapOfN(rapid.StringOf(rapid.SampledFrom([]rune("abc.xyz_é-"))), jsonValue(3), 0, 8)
+}
+
+// checkUnmapped compares a stored unmapped map with its source: every value is
+// the canonical JSON of the source value and decodes back to it.
+func checkUnmapped(rt *rapid.T, got map[string]string, unmapped map[string]any) {
+	if len(got) != len(unmapped) {
+		rt.Fatalf("%d unmapped fields stored, %d in the source", len(got), len(unmapped))
+	}
+	for k, v := range unmapped {
+		want, err := marshal(v)
+		if err != nil {
+			rt.Fatal(err)
+		}
+		if got[k] != want {
+			rt.Fatalf("unmapped[%q] = %s, want %s", k, got[k], want)
+		}
+		dec := json.NewDecoder(bytes.NewReader([]byte(got[k])))
+		dec.UseNumber()
+		var back any
+		if err := dec.Decode(&back); err != nil {
+			rt.Fatalf("unmapped[%q] does not decode: %v", k, err)
+		}
+		if !reflect.DeepEqual(normalizeEmpty(back), normalizeEmpty(v)) {
+			rt.Fatalf("unmapped[%q] decodes to %#v, source %#v", k, back, v)
+		}
+	}
+}
+
+// Property (design 2b): decoding unmapped returns every source field the pack
+// did not place, exactly: the stored string is the canonical JSON of the
+// source value, and decodes back to it. This checks the row the layout hands
+// to the Parquet writer; TestProperty_UnmappedParquetRoundTrip checks the
+// object itself.
 func TestProperty_UnmappedRoundTrip(t *testing.T) {
 	l := testLayout(t)
 	rapid.Check(t, func(rt *rapid.T) {
-		unmapped := rapid.MapOfN(rapid.StringOf(rapid.SampledFrom([]rune("abc.xyz_é-"))), jsonValue(3), 0, 8).Draw(rt, "unmapped")
-		ev := authEvent()
-		ev["unmapped"] = unmapped
-		var body bytes.Buffer
-		enc := json.NewEncoder(&body)
-		enc.SetEscapeHTML(false)
-		if err := enc.Encode(ev); err != nil {
-			rt.Fatal(err)
-		}
-		r := rec(nil)
-		r.Payload.After = rawData(body.Bytes())
-		routed, err := l.Route(r)
+		unmapped := unmappedGen().Draw(rt, "unmapped")
+		routed, err := l.Route(unmappedEvent(rt, unmapped))
 		if err != nil {
 			rt.Fatalf("route: %v", err)
 		}
-		objs, err := l.Encode(3002, []map[string]any{routed.Row}, "zstd")
+		got := map[string]string{}
+		for k, v := range routed.Row["unmapped"].(map[string]any) {
+			got[k] = v.(string)
+		}
+		checkUnmapped(rt, got, unmapped)
+	})
+}
+
+// The same property through the Parquet object, read back with arrow-go.
+// Encoding a typed OCSF object is the costly part (about 0.4 s, several times
+// that under the race detector), so each check writes one object of up to 30
+// events and only the first parquetChecks checks run it.
+func TestProperty_UnmappedParquetRoundTrip(t *testing.T) {
+	const parquetChecks = 12
+	l := testLayout(t)
+	var n atomic.Int32
+	rapid.Check(t, func(rt *rapid.T) {
+		if n.Add(1) > parquetChecks {
+			return
+		}
+		maps := rapid.SliceOfN(unmappedGen(), 1, 30).Draw(rt, "events")
+		rows := make([]map[string]any, len(maps))
+		for i, m := range maps {
+			routed, err := l.Route(unmappedEvent(rt, m))
+			if err != nil {
+				rt.Fatalf("route: %v", err)
+			}
+			rows[i] = routed.Row
+		}
+		objs, err := l.Encode(3002, rows, "zstd")
 		if err != nil {
 			rt.Fatalf("encode: %v", err)
 		}
 		tbl := readTable(t, objs[0])
 		um := column(t, tbl, "unmapped").(*array.Map)
-		got := mapRow(um, 0)
-		if len(got) != len(unmapped) {
-			rt.Fatalf("%d unmapped fields stored, %d in the source", len(got), len(unmapped))
-		}
-		for k, v := range unmapped {
-			want, err := marshal(v)
-			if err != nil {
-				rt.Fatal(err)
-			}
-			if got[k] != want {
-				rt.Fatalf("unmapped[%q] = %s, want %s", k, got[k], want)
-			}
-			dec := json.NewDecoder(bytes.NewReader([]byte(got[k])))
-			dec.UseNumber()
-			var back any
-			if err := dec.Decode(&back); err != nil {
-				rt.Fatalf("unmapped[%q] does not decode: %v", k, err)
-			}
-			if !reflect.DeepEqual(normalizeEmpty(back), normalizeEmpty(v)) {
-				rt.Fatalf("unmapped[%q] decodes to %#v, source %#v", k, back, v)
-			}
+		for i, m := range maps {
+			checkUnmapped(rt, mapRow(um, i), m)
 		}
 	})
 }
