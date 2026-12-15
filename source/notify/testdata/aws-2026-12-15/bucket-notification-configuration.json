@@ -1,0 +1,41 @@
+{
+  "TopicConfigurations": [
+    {
+      "Id": "sns",
+      "TopicArn": "arn:aws:sns:us-west-1:123456789012:conduit-s3notif-6u1u99-topic",
+      "Events": [
+        "s3:ObjectCreated:*"
+      ],
+      "Filter": {
+        "Key": {
+          "FilterRules": [
+            {
+              "Name": "Prefix",
+              "Value": "sns/"
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "QueueConfigurations": [
+    {
+      "Id": "direct",
+      "QueueArn": "arn:aws:sqs:us-west-1:123456789012:conduit-s3notif-6u1u99-direct",
+      "Events": [
+        "s3:ObjectCreated:*"
+      ],
+      "Filter": {
+        "Key": {
+          "FilterRules": [
+            {
+              "Name": "Prefix",
+              "Value": "direct/"
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "EventBridgeConfiguration": {}
+}

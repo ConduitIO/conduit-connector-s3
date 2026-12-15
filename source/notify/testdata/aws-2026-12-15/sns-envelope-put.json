@@ -1,0 +1,12 @@
+{
+  "Type" : "Notification",
+  "MessageId" : "67d7cc30-66db-586b-852e-afaa8f83cc7b",
+  "TopicArn" : "arn:aws:sns:us-west-1:123456789012:conduit-s3notif-6u1u99-topic",
+  "Subject" : "Amazon S3 Notification",
+  "Message" : "{\"Records\":[{\"eventVersion\":\"2.7\",\"eventSource\":\"aws:s3\",\"awsRegion\":\"us-west-1\",\"eventTime\":\"2026-12-15T07:07:04.232Z\",\"eventName\":\"ObjectCreated:Put\",\"userIdentity\":{\"principalId\":\"AWS:AIDAREDACTED\"},\"requestParameters\":{\"sourceIPAddress\":\"192.0.2.1\"},\"responseElements\":{\"x-amz-request-id\":\"1G18MJX8M0CEBYEB\",\"x-amz-id-2\":\"/EVrBX+WIBZLhKD0NhdXeWh9nAK37bwoImEpXqg+l986FB9m4A97RVnK0E3aDnEfsOQ8ZrxIQDbI+uf4Oo+ClRVDZ64IqZtZ\"},\"s3\":{\"s3SchemaVersion\":\"1.0\",\"configurationId\":\"sns\",\"bucket\":{\"name\":\"conduit-s3notif-6u1u99-data\",\"ownerIdentity\":{\"principalId\":\"OWNERREDACTED\"},\"arn\":\"arn:aws:s3:::conduit-s3notif-6u1u99-data\"},\"object\":{\"key\":\"sns/x+y%2Bz.txt\",\"size\":5,\"eTag\":\"5d41402abc4b2a76b9719d911017c592\",\"versionId\":\"mD4K.FHpb490RU_sZNJwFyIBAZGZrO3F\",\"sequencer\":\"006B20E7183386C1A2\"}}}]}",
+  "Timestamp" : "2026-12-15T07:07:04.799Z",
+  "SignatureVersion" : "1",
+  "Signature" : "gPLpBdKwp5conRro3i7nefdDVE1ITexnbIlDOytflmKU2h+t8RDSLZHcHBzStMMVy7TuAJjE+oHedPRIIyv6lnT7Pli3KcMrt5BYsLBzOib5lrekV7W4YN3Z+2KCzbmpqpM4fkGyov41eUpANuqBIoRqxmtRhKa5wVrEnmyg7Ax4IHgXG+gNKPuw4wnQCm45A8nS8oAneYEtW3amWHfESKdpu0fP+jqcrFsfCWO2JubJBFMI+r+tFtOMh8OAlcAUqQu0MS8EQcxsx+FFJWbfJ3MMjFqpdvresY9bhaNeMFsJjUp6w2f0DCBphQ6IGL9UmoEVjPMe8tF0/qSWBXDGFg==",
+  "SigningCertURL" : "https://sns.us-west-1.amazonaws.com/SimpleNotificationService-1e59c4574facfe41babdb2d652f8ebef.pem",
+  "UnsubscribeURL" : "https://sns.us-west-1.amazonaws.com/?Action=Unsubscribe&SubscriptionArn=arn:aws:sns:us-west-1:123456789012:conduit-s3notif-6u1u99-topic:8ac0e170-b671-416a-97b3-5187012003d4"
+}
