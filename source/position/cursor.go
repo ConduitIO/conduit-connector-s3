@@ -104,7 +104,7 @@ func (c ObjectCursor) ToRecordPosition() (opencdc.Position, error) {
 	if len(c.Object) > maxInnerBytes {
 		return nil, fmt.Errorf("%w: object position of %d bytes is too long", ErrInvalid, len(c.Object))
 	}
-	if _, err := ParseV2(c.Object); err != nil {
+	if err := checkObjectPosition(c.Object); err != nil {
 		return nil, err
 	}
 	buf := []byte{v2Marker, v3Version, v3TypeCursor}
@@ -174,8 +174,20 @@ func ParseCursor(p opencdc.Position) (ObjectCursor, error) {
 	if err := checkOp(c.Op); err != nil {
 		return ObjectCursor{}, invalid(p, "unknown cursor operation")
 	}
-	if _, err := ParseV2(c.Object); err != nil {
+	if err := checkObjectPosition(c.Object); err != nil {
 		return ObjectCursor{}, fmt.Errorf("object position inside a cursor: %w", err)
 	}
 	return c, nil
+}
+
+// checkObjectPosition checks the object position a cursor embeds: a v2
+// position (listing mode) or a v4 one (notification mode). A connector
+// without v4 parses an embedded v4 with ParseV2 and refuses it.
+func checkObjectPosition(p opencdc.Position) error {
+	if IsNotification(p) {
+		_, err := ParseNotification(p)
+		return err
+	}
+	_, err := ParseV2(p)
+	return err
 }

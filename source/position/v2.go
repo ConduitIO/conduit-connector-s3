@@ -528,10 +528,14 @@ func (r *reader) tracked() []TrackedUpload {
 // Parsed is a persisted position of any format. Exactly one of V1 and V2 is
 // set, or neither for a nil position (a fresh start). Cursor is set for a v3
 // position (a record inside an object); V2 is then the object's own position.
+//
+// Notification is set for a v4 position (notification mode), alone or as the
+// object position of a cursor.
 type Parsed struct {
-	V1     *Position
-	V2     *V2
-	Cursor *ObjectCursor
+	V1           *Position
+	V2           *V2
+	Notification *NotificationV4
+	Cursor       *ObjectCursor
 }
 
 // Parse reads a persisted position of any format. v1 positions are read
@@ -545,11 +549,25 @@ func Parse(p opencdc.Position) (Parsed, error) {
 		if err != nil {
 			return Parsed{}, err
 		}
+		if IsNotification(c.Object) {
+			n, err := ParseNotification(c.Object)
+			if err != nil {
+				return Parsed{}, err
+			}
+			return Parsed{Notification: &n, Cursor: &c}, nil
+		}
 		v, err := ParseV2(c.Object)
 		if err != nil {
 			return Parsed{}, err
 		}
 		return Parsed{V2: &v, Cursor: &c}, nil
+	}
+	if IsNotification(p) {
+		n, err := ParseNotification(p)
+		if err != nil {
+			return Parsed{}, err
+		}
+		return Parsed{Notification: &n}, nil
 	}
 	if IsV2(p) {
 		v, err := ParseV2(p)
