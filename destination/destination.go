@@ -18,16 +18,21 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
 	"github.com/conduitio/conduit-commons/opencdc"
+	"github.com/conduitio/conduit-commons/schema"
 	"github.com/conduitio/conduit-connector-s3/destination/format"
+	"github.com/conduitio/conduit-connector-s3/destination/format/typedparquet"
 	"github.com/conduitio/conduit-connector-s3/destination/partitioner"
 	"github.com/conduitio/conduit-connector-s3/destination/writer"
 	"github.com/conduitio/conduit-connector-s3/internal/logsafe"
 	sdk "github.com/conduitio/conduit-connector-sdk"
+	sdkschema "github.com/conduitio/conduit-connector-sdk/schema"
 )
 
 // Default batching: the destination buffers records and writes them as one
@@ -61,6 +66,11 @@ type Destination struct {
 	// now is the clock of the wallclock timestamp extractor; a field so tests
 	// can fix it.
 	now func() time.Time
+	// typedSchemas caches compiled payload schemas for format.parquet.typed,
+	// by subject and version (schemas are immutable once registered).
+	typedSchemas map[string]*typedparquet.Schema
+	// getSchema fetches a registered schema; a field so tests can replace it.
+	getSchema func(ctx context.Context, subject string, version int) (schema.Schema, error)
 }
 
 func NewDestination() sdk.Destination {
@@ -184,6 +194,11 @@ func (d *Destination) checkBucketEncryption(ctx context.Context, w *writer.S3) {
 // It returns the number of records, from the start of the slice, that are
 // stored: the SDK acks exactly those and nacks the rest with the error.
 func (d *Destination) Write(ctx context.Context, records []opencdc.Record) (int, error) {
+	if d.encoder.ParquetTyped {
+		// Records with different payload schemas go to different objects,
+		// so typed Parquet always groups, with or without a partitioner.
+		return d.writePartitioned(ctx, records)
+	}
 	if d.partition == nil {
 		batch := &writer.Batch{Records: records, Format: d.encoder}
 		err := d.Writer.Write(ctx, batch)
@@ -195,10 +210,12 @@ func (d *Destination) Write(ctx context.Context, records []opencdc.Record) (int,
 	return d.writePartitioned(ctx, records)
 }
 
-// group is the records of one batch that go to one directory. first is the
-// index of the group's first record in the batch.
+// group is the records of one batch that go to one object: one directory
+// and, with format.parquet.typed, one payload schema. first is the index of
+// the group's first record in the batch.
 type group struct {
 	dir     string
+	enc     format.Encoder
 	first   int
 	records []opencdc.Record
 }
@@ -219,35 +236,49 @@ type group struct {
 // into the batch, and acking up to that index would ack records of later
 // groups that were never written.
 func (d *Destination) writePartitioned(ctx context.Context, records []opencdc.Record) (int, error) {
-	now := d.now()
+	var now time.Time
+	if d.partition != nil {
+		now = d.now()
+	}
 	var groups []*group
 	byDir := map[string]*group{}
 	limit, stopErr := len(records), error(nil)
 	for i, r := range records {
-		if err := d.encoder.Check(r); err != nil {
+		enc, schemaKey, err := d.recordEncoder(ctx, r)
+		if err != nil {
+			// The schema could not be resolved (a registry error, not a
+			// property of the record): nothing from here on is written.
+			limit, stopErr = i, err
+			break
+		}
+		if err := enc.Check(r); err != nil {
 			// Refused like a record without a partition: everything before
 			// it is still written and acked.
 			limit, stopErr = i, &format.RecordError{Index: i, Position: r.Position, Err: err}
 			break
 		}
-		dir, err := d.partition(r, now)
-		if err != nil {
-			// Records from here on are not written in this call; the
-			// earlier ones still are, so that the ones before i are acked.
-			limit, stopErr = i, err
-			break
+		dir := ""
+		if d.partition != nil {
+			dir, err = d.partition(r, now)
+			if err != nil {
+				// Records from here on are not written in this call; the
+				// earlier ones still are, so that the ones before i are acked.
+				limit, stopErr = i, err
+				break
+			}
 		}
-		g, ok := byDir[dir]
+		key := dir + "\x00" + schemaKey
+		g, ok := byDir[key]
 		if !ok {
-			g = &group{dir: dir, first: i}
-			byDir[dir] = g
+			g = &group{dir: dir, enc: enc, first: i}
+			byDir[key] = g
 			groups = append(groups, g)
 		}
 		g.records = append(g.records, r)
 	}
 
 	for _, g := range groups {
-		if err := d.Writer.Write(ctx, &writer.Batch{Records: g.records, Format: d.encoder, Dir: g.dir}); err != nil {
+		if err := d.Writer.Write(ctx, &writer.Batch{Records: g.records, Format: g.enc, Dir: g.dir}); err != nil {
 			// Invariant 1: report as written only records whose object
 			// PutObject confirmed. Groups are written in order of their first
 			// record, so everything before g.first is stored. This also holds
@@ -262,6 +293,58 @@ func (d *Destination) writePartitioned(ctx context.Context, records []opencdc.Re
 		return limit, stopErr
 	}
 	return len(records), nil
+}
+
+// recordEncoder returns the encoder of the object a record goes to and the
+// key that separates objects: the default encoder and "" unless
+// format.parquet.typed is on, in which case the encoder carries the record's
+// compiled payload schema and the key is subject:version. A record without a
+// payload schema, or with one that has no exact Parquet type, gets an encoder
+// whose Check refuses it with the code.
+func (d *Destination) recordEncoder(ctx context.Context, r opencdc.Record) (format.Encoder, string, error) {
+	enc := d.encoder
+	if !enc.ParquetTyped {
+		return enc, "", nil
+	}
+	subject, errS := r.Metadata.GetPayloadSchemaSubject()
+	version, errV := r.Metadata.GetPayloadSchemaVersion()
+	// guard: typed-parquet-schema-missing tests=TestDestination_TypedParquet_RefusesRecordWithoutSchema pkgs=./destination
+	if errS != nil || errV != nil || subject == "" {
+		return refusingEncoder(enc, typedparquet.CodeSchemaMissing, "the record has no payload schema (opencdc.payload.schema.subject and .version); format.parquet.typed types columns from it"), "", nil
+	}
+	key := subject + ":" + strconv.Itoa(version)
+	if s, ok := d.typedSchemas[key]; ok {
+		enc.Typed = s
+		return enc, key, nil
+	}
+	get := d.getSchema
+	if get == nil {
+		get = sdkschema.Get
+	}
+	sch, err := get(ctx, subject, version)
+	if err != nil {
+		return enc, "", fmt.Errorf("fetching payload schema %s for format.parquet.typed: %w", key, err)
+	}
+	if sch.Type != schema.TypeAvro {
+		return refusingEncoder(enc, typedparquet.CodeSchemaUnsupported, fmt.Sprintf("payload schema %s is of type %s; only Avro is supported", key, sch.Type)), key, nil
+	}
+	compiled, err := typedparquet.Compile(subject, version, sch.Bytes)
+	if err != nil {
+		return refusingEncoder(enc, typedparquet.CodeSchemaUnsupported, err.Error()), key, nil
+	}
+	if d.typedSchemas == nil {
+		d.typedSchemas = map[string]*typedparquet.Schema{}
+	}
+	d.typedSchemas[key] = compiled
+	enc.Typed = compiled
+	return enc, key, nil
+}
+
+// refusingEncoder is an encoder whose Check refuses every record with msg.
+func refusingEncoder(enc format.Encoder, code, msg string) format.Encoder {
+	enc.Typed = nil
+	enc.TypedRefusal = &typedparquet.Error{Code: code, Rule: strings.TrimPrefix(msg, code+": ")}
+	return enc
 }
 
 // Teardown gracefully disconnects the client

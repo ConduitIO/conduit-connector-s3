@@ -78,10 +78,25 @@ type Config struct {
 	// the leading dot.
 	BytearrayExtension string `json:"format.bytearray.extension" default:".bin"`
 	// Compression of the objects: none or gzip for json and bytearray (gzip
-	// appends .gz to the extension), none, gzip or snappy (the column codec)
-	// for parquet. Empty means the format's default: none for json and
+	// appends .gz to the extension), none, gzip, snappy or zstd (the column
+	// codec) for parquet. Empty means the format's default: none for json and
 	// bytearray, gzip for parquet.
 	Compression string `json:"compression"`
+	// Write Parquet with a typed payload column instead of the payload as
+	// one string. The column types come from the record's payload schema
+	// (the opencdc.payload.schema.* metadata, resolved in Conduit's schema
+	// registry): ints, floats, decimals, dates, times, timestamps, nested
+	// records, lists, maps and nullability map to the matching Parquet
+	// types. operation, position, key and metadata stay as in the default
+	// layout. Records with different payload schemas go to different
+	// objects. A record without a payload schema
+	// (s3.destination.parquet_schema_missing), with a schema that has no
+	// exact Parquet type (s3.destination.parquet_schema_unsupported), with a
+	// value that does not fit its column exactly
+	// (s3.destination.parquet_value_mismatch) or with a raw payload
+	// (s3.destination.parquet_payload_not_structured) fails; nothing is
+	// coerced. Only with format parquet.
+	ParquetTyped bool `json:"format.parquet.typed" default:"false"`
 
 	// Server-side encryption to request for every object written: AES256
 	// (SSE-S3), aws:kms (SSE-KMS) or aws:kms:dsse (DSSE-KMS). Leave empty to
@@ -171,7 +186,16 @@ func (c *Config) PartitionerConfig() partitioner.Config {
 // Encoder builds the encoder from the format settings. Errors name the config
 // path and the fix.
 func (c *Config) Encoder() (format.Encoder, error) {
-	return format.NewEncoder(c.Format, c.BytearraySeparator, c.BytearrayExtension, format.Compression(c.Compression))
+	e, err := format.NewEncoder(c.Format, c.BytearraySeparator, c.BytearrayExtension, format.Compression(c.Compression))
+	if err != nil {
+		return e, err
+	}
+	if c.ParquetTyped && c.Format != format.Parquet {
+		return format.Encoder{}, fmt.Errorf("%s: only valid with format parquet, not %s (remove it or use format parquet): %w",
+			format.ConfigKeyParquetTyped, c.Format, config.ErrInvalidParameterValue)
+	}
+	e.ParquetTyped = c.ParquetTyped
+	return e, nil
 }
 
 // Validate implements sdk.Validatable: the SDK calls it automatically after

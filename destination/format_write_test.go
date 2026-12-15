@@ -205,7 +205,9 @@ func TestDestinationConfig_RejectsInvalidFormatOptions(t *testing.T) {
 	ctx := context.Background()
 	for name, cfg := range map[string]map[string]string{
 		"snappy with json": {"format": "json", "compression": "snappy"},
-		"unknown codec":    {"format": "parquet", "compression": "zstd"},
+		"unknown codec":    {"format": "parquet", "compression": "lz4"},
+		"zstd with json":   {"format": "json", "compression": "zstd"},
+		"typed with json":  {"format": "json", "format.parquet.typed": "true"},
 		"bad separator":    {"format": "bytearray", "format.bytearray.separator": `\q`},
 	} {
 		t.Run(name, func(t *testing.T) {

@@ -435,7 +435,9 @@ collision would overwrite an acknowledged object.
   `Key` and `Metadata`; payload and key are JSON strings. A record whose key,
   payload, position or metadata is not valid UTF-8 is refused with the error
   `s3.destination.invalid_utf8` instead of being stored with replaced bytes.
-- `parquet`: the same fields as string columns.
+- `parquet`: the same fields as string columns. With
+  `format.parquet.typed: true`, the payload is a typed column instead (see
+  below).
 - `bytearray`: the payload bytes of every record, unchanged, each followed
   by `format.bytearray.separator` (default a newline). Structured payloads
   are written as their JSON encoding. A record without a payload (a delete,
@@ -449,8 +451,47 @@ collision would overwrite an acknowledged object.
 
 `compression` is `none` or `gzip` for `json` and `bytearray` (gzip appends
 `.gz` to the extension and sets the content type to `application/gzip`), and
-`none`, `gzip` (default) or `snappy` for `parquet`, where it is the column
-codec.
+`none`, `gzip` (default), `snappy` or `zstd` for `parquet`, where it is the
+column codec.
+
+#### Typed Parquet (`format.parquet.typed`)
+
+Off by default; the default Parquet output is unchanged (byte for byte, see
+`destination/format/default_parquet_test.go`). With `format.parquet.typed:
+true`, each object has the columns `operation`, `position`, `key` and
+`metadata` as before, and a `payload` column whose type comes from the
+record's payload schema: the `opencdc.payload.schema.subject` and `.version`
+metadata, resolved in Conduit's schema registry. The payload must be decoded
+with its schema, which the SDK does by default
+(`sdk.schema.extract.payload.enabled`). Records with different payload
+schemas go to different objects. A delete has a null payload.
+
+| Avro | Parquet (Arrow) |
+| --- | --- |
+| `boolean`, `int`, `long` | `bool`, `int32`, `int64` |
+| `float`, `double` | `float32`, `float64`; a JSON number (how connector protocol v3 delivers decimals) only when the column holds it exactly, so `0.1` and `9007199254740993` are refused for `double` |
+| `string`, `enum`, `uuid` | `utf8` |
+| `bytes`, `fixed(n)` | `binary`, `fixed_size_binary(n)` |
+| `decimal(p, s)` | `decimal128(p, s)`, or `decimal256` above precision 38 |
+| `date`, `time-millis`, `time-micros` | `date32`, `time32[ms]`, `time64[us]` |
+| `timestamp-millis/-micros/-nanos` | `timestamp[ms/us/ns, UTC]` |
+| `local-timestamp-*` | `timestamp` without a time zone |
+| `record`, `array`, `map` | `struct`, `list`, `map<utf8, ...>` |
+| `["null", T]` | nullable `T` |
+
+Nothing is coerced (invariant 6). These records fail, and are nacked with the
+records after them, while the records before them are written and acked:
+
+| Code | When |
+| --- | --- |
+| `s3.destination.parquet_schema_missing` | the record has no payload schema |
+| `s3.destination.parquet_schema_unsupported` | the schema has no exact Parquet type: a union of two non-null types, a recursive record, an empty record, the `duration` logical type, a schema that is not Avro or not a record |
+| `s3.destination.parquet_value_mismatch` | a value does not fit its column exactly: the wrong type, an integer out of range, a float or JSON number the column cannot hold exactly, a decimal with more fraction digits than the scale or more digits than the precision, a time finer than the column's unit, a date with a time of day, an enum value that is not a symbol, a fixed value of the wrong size, a field the schema does not have, a missing field that is not nullable |
+| `s3.destination.parquet_payload_not_structured` | the payload is raw bytes (schema decoding is off) |
+
+The error names the column path (for example `payload.actor.user.uid`) and
+the rule, never the value. A schema registry error is not a record's fault:
+the batch stops at that record and nothing from there on is written.
 
 When a record is refused, the records before it in the batch are written as
 one object and acked, the refused record and the ones after it are nacked
@@ -930,7 +971,7 @@ pipelines:
           # Required: no
           aws.sseKmsKeyId: ""
           # Compression of the objects: none or gzip for json and bytearray
-          # (gzip appends .gz to the extension), none, gzip or snappy (the
+          # (gzip appends .gz to the extension), none, gzip, snappy or zstd (the
           # column codec) for parquet. Empty means the format's default: none
           # for json and bytearray, gzip for parquet.
           # Type: string
@@ -972,6 +1013,23 @@ pipelines:
           # Type: string
           # Required: no
           format.bytearray.separator: "\n"
+          # Write Parquet with a typed payload column instead of the payload as
+          # one string. The column types come from the record's payload schema
+          # (the opencdc.payload.schema.* metadata, resolved in Conduit's schema
+          # registry): ints, floats, decimals, dates, times, timestamps, nested
+          # records, lists, maps and nullability map to the matching Parquet
+          # types. operation, position, key and metadata stay as in the default
+          # layout. Records with different payload schemas go to different
+          # objects. A record without a payload schema
+          # (s3.destination.parquet_schema_missing), with a schema that has no
+          # exact Parquet type (s3.destination.parquet_schema_unsupported), with
+          # a value that does not fit its column exactly
+          # (s3.destination.parquet_value_mismatch) or with a raw payload
+          # (s3.destination.parquet_payload_not_structured) fails; nothing is
+          # coerced. Only with format parquet.
+          # Type: bool
+          # Required: no
+          format.parquet.typed: "false"
           # The directory layout under the prefix (<name> is the object name,
           # <UnixNano>-<writer id>-<counter>). "none" writes every batch to
           # <prefix>/<name>.<ext>, as earlier versions do. The others reproduce
