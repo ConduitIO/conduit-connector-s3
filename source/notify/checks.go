@@ -55,6 +55,9 @@ var (
 // message seen is older than half the retention period.
 const CodeRetentionAtRisk = "s3.notification.retention_at_risk"
 
+// attrTrue is how SQS and SNS write a true attribute.
+const attrTrue = "true"
+
 // QueueAPI is the part of the SQS client the checks use.
 type QueueAPI interface {
 	GetQueueAttributes(ctx context.Context, in *sqs.GetQueueAttributesInput, opts ...func(*sqs.Options)) (*sqs.GetQueueAttributesOutput, error)
@@ -76,7 +79,7 @@ func CheckQueue(ctx context.Context, q QueueAPI, queueURL, redriveURL string) (Q
 	}
 	a := out.Attributes
 	info := QueueInfo{ARN: a[string(sqstypes.QueueAttributeNameQueueArn)]}
-	if a[string(sqstypes.QueueAttributeNameFifoQueue)] == "true" {
+	if a[string(sqstypes.QueueAttributeNameFifoQueue)] == attrTrue {
 		return info, fmt.Errorf("%w: the queue is a FIFO queue, which S3 cannot send notifications to; use a standard queue", ErrUnrouted)
 	}
 	secs, err := strconv.Atoi(a[string(sqstypes.QueueAttributeNameMessageRetentionPeriod)])
@@ -296,7 +299,7 @@ func subscribed(ctx context.Context, n SNSAPI, topic, queue string, raw bool) (b
 				}
 				return false, fmt.Errorf("could not read the subscription's attributes: %w", err)
 			}
-			if (a.Attributes["RawMessageDelivery"] == "true") == raw {
+			if (a.Attributes["RawMessageDelivery"] == attrTrue) == raw {
 				return true, nil
 			}
 		}
