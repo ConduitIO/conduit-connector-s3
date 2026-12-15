@@ -38,12 +38,13 @@ jobs:
           tar xzf ./*Linux_x86_64.tar.gz conduit
           echo "CONDUIT_BIN=$RUNNER_TEMP/conduit/conduit" >> "$GITHUB_ENV"
 
-      - name: Start MinIO
+      - name: Start MinIO and ElasticMQ
         run: docker compose -f test/docker-compose.yml up -d --wait
 
       - name: Chaos test
         env:
           MINIO_ENDPOINT: http://localhost:9000
+          SQS_ENDPOINT: http://localhost:9324
           CHAOS_ARTIFACTS: ${{ runner.temp }}/chaos-logs
           CHAOS_PID_FILE: ${{ runner.temp }}/chaos-pids
         run: go test -tags chaos -count=1 -timeout 15m -v ./test/chaos
