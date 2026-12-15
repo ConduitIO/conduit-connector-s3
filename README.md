@@ -930,7 +930,7 @@ pipelines:
           # Required: no
           aws.sseKmsKeyId: ""
           # Compression of the objects: none or gzip for json and bytearray
-          # (gzip appends .gz to the extension), none, gzip or snappy (the
+          # (gzip appends .gz to the extension), none, gzip, snappy or zstd (the
           # column codec) for parquet. Empty means the format's default: none
           # for json and bytearray, gzip for parquet.
           # Type: string
@@ -971,7 +971,24 @@ pipelines:
           # separator the data cannot contain, or use json or parquet.
           # Type: string
           # Required: no
-          format.bytearray.separator: "\n"
+          format.bytearray.separator: "\\n"
+          # Write Parquet with a typed payload column instead of the payload as
+          # one string. The column types come from the record's payload schema
+          # (the opencdc.payload.schema.* metadata, resolved in Conduit's schema
+          # registry): ints, floats, decimals, dates, times, timestamps, nested
+          # records, lists, maps and nullability map to the matching Parquet
+          # types. operation, position, key and metadata stay as in the default
+          # layout. Records with different payload schemas go to different
+          # objects. A record without a payload schema
+          # (s3.destination.parquet_schema_missing), with a schema that has no
+          # exact Parquet type (s3.destination.parquet_schema_unsupported), with
+          # a value that does not fit its column exactly
+          # (s3.destination.parquet_value_mismatch) or with a raw payload
+          # (s3.destination.parquet_payload_not_structured) fails; nothing is
+          # coerced. Only with format parquet.
+          # Type: bool
+          # Required: no
+          format.parquet.typed: "false"
           # The directory layout under the prefix (<name> is the object name,
           # <UnixNano>-<writer id>-<counter>). "none" writes every batch to
           # <prefix>/<name>.<ext>, as earlier versions do. The others reproduce
