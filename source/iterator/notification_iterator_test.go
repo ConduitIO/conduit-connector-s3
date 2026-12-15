@@ -368,6 +368,19 @@ func TestNotification_ForeignObjectStops(t *testing.T) {
 	}
 }
 
+// A route-check probe object is skipped before the foreign-object check:
+// its notification is consumed even outside the prefix, and the source keeps
+// running.
+func TestNotification_ProbeKeySkippedBeforeForeignCheck(t *testing.T) {
+	is := is.New(t)
+	h := newNotifHarness(t)
+	h.cfg.Prefix = "in/"
+	probe := &mVersion{id: "v-probe", etag: `"p"`, modified: tNow, body: ".conduit-probe/3f1c2b7e-5d4a-4c8b-9e2f-1a2b3c4d5e6f#x"}
+	h.q.send(s3Event("b", probe))
+	is.Equal(len(drain(t, h.open(h.watching()))), 0)
+	is.Equal(h.q.live(), 0) // consumed, not a foreign_object stop
+}
+
 // A record emitted by an earlier run carries that run's nonce. Its ack must
 // not delete the message this run received again and still has in flight.
 func TestNotification_AckFromEarlierRunDeletesNothing(t *testing.T) {
