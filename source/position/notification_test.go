@@ -51,6 +51,7 @@ func genNotification(t *rapid.T) NotificationV4 {
 		n.Origin = OriginReconcile
 	default:
 		n.Origin = OriginMessage
+		n.Run = rapid.Uint64Min(1).Draw(t, "run")
 		n.MessageID = rapid.StringN(1, 40, MaxMessageIDBytes).Draw(t, "message id")
 		n.ObjectIndex = rapid.Uint64().Draw(t, "object index")
 	}
@@ -160,10 +161,12 @@ func TestNotification_EncodeRejectsInvalid(t *testing.T) {
 	t0 := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
 	h := DeliveredHash("k", "v")
 	for name, n := range map[string]NotificationV4{
-		"message origin without id":    {W: t0, Origin: OriginMessage},
+		"message origin without id":    {W: t0, Origin: OriginMessage, Run: 1},
+		"message origin without run":   {W: t0, Origin: OriginMessage, MessageID: "m"},
+		"reconcile origin with a run":  {W: t0, Origin: OriginReconcile, Run: 1},
 		"reconcile origin with an id":  {W: t0, Origin: OriginReconcile, MessageID: "m"},
 		"unknown origin":               {W: t0, Origin: 'x'},
-		"long message id":              {W: t0, Origin: OriginMessage, MessageID: strings.Repeat("m", MaxMessageIDBytes+1)},
+		"long message id":              {W: t0, Origin: OriginMessage, Run: 1, MessageID: strings.Repeat("m", MaxMessageIDBytes+1)},
 		"duplicate delivered":          {W: t0, Delivered: []Delivered{{Modified: t0, Hash: h}, {Modified: t0, Hash: h}}},
 		"W out of range":               {W: time.UnixMilli(-1)},
 		"snapshot with watching state": {Snapshot: &SnapshotV2{Cut: t0}, W: t0},
@@ -181,7 +184,7 @@ func TestNotification_EncodeRejectsInvalid(t *testing.T) {
 // also 16384 entries.
 func TestNotification_SizeAtDefaultLimit(t *testing.T) {
 	w := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
-	n := NotificationV4{W: w, LastReceive: w, Origin: OriginMessage, MessageID: "0b5b9f9a-3c2e-4d1b-9f0e-2a7c1d9e8f10", ObjectIndex: 3}
+	n := NotificationV4{W: w, LastReceive: w, Origin: OriginMessage, Run: 0x9e3779b97f4a7c15, MessageID: "0b5b9f9a-3c2e-4d1b-9f0e-2a7c1d9e8f10", ObjectIndex: 3}
 	e := CDCV2{S: Tuple{Time: w, Inf: true}}
 	for i := 0; i < 16384; i++ {
 		m := w.Add(time.Duration(i-8192) * 5273 * time.Millisecond) // about +-12h around W
@@ -337,7 +340,7 @@ func FuzzParseNotification(f *testing.F) {
 	t0 := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
 	for _, n := range []NotificationV4{
 		{Snapshot: &SnapshotV2{Cut: t0, LastKey: "k", Tracked: []TrackedUpload{{KeyHash: KeyHash("u"), Initiated: t0}}}},
-		{W: t0, LastReceive: t0, Origin: OriginMessage, MessageID: "m", ObjectIndex: 2, Delivered: []Delivered{{Modified: t0.Add(-time.Minute), Hash: DeliveredHash("a", "v")}}},
+		{W: t0, LastReceive: t0, Origin: OriginMessage, Run: 7, MessageID: "m", ObjectIndex: 2, Delivered: []Delivered{{Modified: t0.Add(-time.Minute), Hash: DeliveredHash("a", "v")}}},
 		{W: t0, Origin: OriginReconcile},
 	} {
 		p, err := n.ToRecordPosition()

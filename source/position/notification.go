@@ -42,8 +42,9 @@ import (
 // continued) from a listing-mode one (refused, ErrModeSwitchMidSnapshot).
 //
 // The watching state is the committed reconciliation watermark W, the time
-// of the last successful receive, the record's origin (an SQS message and the
-// index of the object in it, or a reconciliation pass), and the delivered set
+// of the last successful receive, the record's origin (an SQS message, the
+// run of the iterator that received it and the index of the object in it, or
+// a reconciliation pass), and the delivered set
 // D: the object versions delivered at or after W - margin, so that neither a
 // later pass nor a duplicate notification delivers them again.
 //
@@ -96,6 +97,13 @@ type NotificationV4 struct {
 	LastReceive time.Time
 	// Origin is OriginNone, OriginMessage or OriginReconcile.
 	Origin byte
+	// Run is the nonce of the iterator run that received the message, for
+	// OriginMessage only, and never zero there. A run deletes a message only
+	// on the ack of a record carrying its own nonce, so an ack of a record
+	// emitted by an earlier run (of this or another process) can never
+	// delete a message the current run received again and still has in
+	// flight.
+	Run uint64
 	// MessageID and ObjectIndex identify the SQS message and the object in
 	// it, for OriginMessage only.
 	MessageID   string
@@ -130,19 +138,19 @@ func IsNotification(p opencdc.Position) bool {
 
 func checkOrigin(n NotificationV4) error {
 	if n.Snapshot != nil {
-		if !n.W.IsZero() || !n.LastReceive.IsZero() || n.Origin != OriginNone || n.MessageID != "" || n.ObjectIndex != 0 || len(n.Delivered) != 0 {
+		if !n.W.IsZero() || !n.LastReceive.IsZero() || n.Origin != OriginNone || n.Run != 0 || n.MessageID != "" || n.ObjectIndex != 0 || len(n.Delivered) != 0 {
 			return fmt.Errorf("%w: a snapshot-phase position carries no watching state", ErrInvalid)
 		}
 		return nil
 	}
 	switch n.Origin {
 	case OriginNone, OriginReconcile:
-		if n.MessageID != "" || n.ObjectIndex != 0 {
-			return fmt.Errorf("%w: only a message origin carries a message id", ErrInvalid)
+		if n.Run != 0 || n.MessageID != "" || n.ObjectIndex != 0 {
+			return fmt.Errorf("%w: only a message origin carries a run, a message id and an object index", ErrInvalid)
 		}
 	case OriginMessage:
-		if n.MessageID == "" {
-			return fmt.Errorf("%w: a message origin needs a message id", ErrInvalid)
+		if n.MessageID == "" || n.Run == 0 {
+			return fmt.Errorf("%w: a message origin needs a message id and a non-zero run", ErrInvalid)
 		}
 	default:
 		return fmt.Errorf("%w: unknown origin %q", ErrInvalid, n.Origin)
@@ -165,6 +173,7 @@ func checkOrigin(n NotificationV4) error {
 //	varint      W (unix ms)
 //	varint      LastReceive (unix ms; 0 before the first receive)
 //	byte        origin
+//	8 bytes     run nonce, big endian (origin 'm' only)
 //	uvarint+n   message id (empty unless origin 'm')
 //	uvarint     object index
 //	uvarint     number of delivered entries
@@ -214,6 +223,9 @@ func (n NotificationV4) ToRecordPosition() (opencdc.Position, error) {
 	}
 	buf = binary.AppendVarint(buf, lr)
 	buf = append(buf, n.Origin)
+	if n.Origin == OriginMessage {
+		buf = binary.BigEndian.AppendUint64(buf, n.Run)
+	}
 	buf = appendString(buf, n.MessageID)
 	buf = binary.AppendUvarint(buf, n.ObjectIndex)
 	buf = binary.AppendUvarint(buf, uint64(len(n.Delivered)))
@@ -316,6 +328,9 @@ func (r *reader) watching(n *NotificationV4) {
 		n.LastReceive = time.UnixMilli(lr).UTC()
 	}
 	n.Origin = r.byte()
+	if n.Origin == OriginMessage {
+		n.Run = r.uint64()
+	}
 	n.MessageID = r.string(MaxMessageIDBytes)
 	n.ObjectIndex = r.uvarint()
 	cnt := r.count(MaxDeliveredEntries)
@@ -343,4 +358,18 @@ func (r *reader) watching(n *NotificationV4) {
 		seen[h] = struct{}{}
 		n.Delivered = append(n.Delivered, Delivered{Modified: time.UnixMilli(base + d).UTC(), Hash: h})
 	}
+}
+
+// uint64 reads 8 bytes, big endian.
+func (r *reader) uint64() uint64 {
+	if r.err != nil {
+		return 0
+	}
+	if len(r.b) < 8 {
+		r.fail("truncated run")
+		return 0
+	}
+	v := binary.BigEndian.Uint64(r.b[:8])
+	r.b = r.b[8:]
+	return v
 }
