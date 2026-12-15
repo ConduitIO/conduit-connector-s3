@@ -672,7 +672,58 @@ layout can notice:
   there.
 
 `builtin:kafka` does not set `kafka.partition` yet, so `partitioner: default`
-needs it set by a processor until it does.<!-- /readmegen:description -->
+needs it set by a processor until it does.
+
+### Amazon Security Lake (`layout: security-lake`)
+
+`layout: security-lake` writes OCSF events into Amazon Security Lake custom sources (design: ConduitIO/conduit
+`docs/design-documents/20261214-security-data-connectors.md`, section 2b; premises verified on a real Security
+Lake in ConduitIO/conduit#3807). Records are OCSF 1.3.0 events, structured or a JSON object as raw bytes, with no
+record schema.
+
+```yaml
+format: parquet
+layout: security-lake
+aws.bucket: aws-security-data-lake-<region>-<uid>
+aws.region: us-west-1
+securityLake.sources: "3002:okta-auth:1.0"   # <class_uid>:<sourceName>:<sourceVersion>, one per class
+securityLake.accountId: "123456789012"
+```
+
+- **Where objects go.** `ext/<sourceName>/<sourceVersion>/region=<r>/accountId=<a>/eventDay=<YYYYMMDD>/`, the
+  location Security Lake gives each custom source; `eventDay` is the UTC day of the record's own `time`. One
+  object holds one class. `prefix` and `partitioner` cannot be set.
+- **Columns.** Typed Parquet from the OCSF 1.3.0 schema of the record's `class_uid` (zstd by default, or
+  `compression: snappy`). `unmapped`, any other generic object, `json_t` values and objects nested deeper than
+  four levels are written as their JSON encoding (a map of JSON strings for `unmapped`), so nothing is lost.
+- **Refusals.** Security Lake accepts any class and OCSF version under a source and merges them into the source's
+  table, so the connector refuses what does not belong. Each refusal fails that record (nack, so the DLQ policy
+  applies); the records before it are written and acknowledged.
+
+  | Code | Meaning and fix |
+  | --- | --- |
+  | `securitylake.schema_missing` | `metadata.version` or `class_uid` is missing, or names no built-in schema (only OCSF 1.3.0). Map the event to OCSF 1.3.0. |
+  | `securitylake.ocsf_version_unsupported` | `metadata.version` is above 1.3, which Security Lake does not take. Use a 1.3.0 mapping. |
+  | `securitylake.class_unrouted` | No custom source is configured for the class. Add one to `securityLake.sources`. |
+  | `securitylake.time_missing` | `time` is missing or not epoch milliseconds. Ingest time is never used. |
+  | `securitylake.account_mismatch` | `cloud.account.uid` differs from `securityLake.accountId`. Route the record to that account's destination. A record without an account goes to `accountId=external`. |
+  | `securitylake.schema_mismatch` | A value does not fit its column (the message names the column and the rule), an attribute is not in the class, or a string is not valid UTF-8. Fix the mapping. |
+
+- **Window and object size.** On the classic engine the window is the SDK's batching: `sdk.batch.delay` and
+  `sdk.batch.size`, which default to 5 minutes and 100000 records for this layout, each when left unset (100000
+  typed events are about 64 MiB at the 680 bytes per event measured in ConduitIO/conduit#3807). On arch-v2 the
+  engine batches with the pipeline's `sdk.batch.*`. Objects are cut at 64 MiB: arch-v2 stops a pipeline whose
+  destination acknowledges nothing for one minute (`pipeline.destination_withheld_acks`), and encoding a 256 MB
+  typed OCSF object alone took about 32 s on a fast machine. On arch-v2 keep `sdk.batch.size` so that a flush
+  encodes and uploads well under a minute. Records are acknowledged only after the `PutObject` of every object
+  that holds them; a restart redelivers the rest (duplicates under new keys, never an overwrite).
+- **No Open probe.** The conditional-write probe is not written under a lake location: the custom source's role
+  cannot delete it, and the lake's lifecycle rule does not cover it. Every `PutObject` still sends
+  `If-None-Match: *`, and no ACL header.
+- **Credentials.** Security Lake gives each custom source a role to assume with an external ID; assume-role
+  settings come in a later release. The role's sessions last one hour.
+- **Retention.** The lake expires objects by when they were written, not by `eventDay`, so a late event lives the
+  full retention from its write.<!-- /readmegen:description -->
 
 ## Authentication
 

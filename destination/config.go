@@ -198,10 +198,11 @@ const (
 	LayoutSecurityLake = "security-lake"
 )
 
-// Security Lake defaults for sdk.batch.size and sdk.batch.delay when they are
-// left at the destination's general defaults: a window of five minutes
-// (Security Lake asks for objects every 5 minutes to 1 day; small typed OCSF
-// objects are expensive), bounded in records.
+// Security Lake defaults for sdk.batch.size and sdk.batch.delay, each applied
+// when its setting is left at the destination's general default: a window of
+// five minutes (Security Lake asks for objects every 5 minutes to 1 day) and
+// 100000 records, about 64 MiB of typed OCSF at the 680 bytes per event
+// measured for conduit#3807, the object cut.
 const (
 	securityLakeBatchSize  = 100000
 	securityLakeBatchDelay = 5 * time.Minute

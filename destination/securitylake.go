@@ -29,9 +29,10 @@ import (
 
 // openSecurityLake builds the layout and applies its batching defaults.
 //
-// The window is the SDK's batching on the classic engine: when
-// sdk.batch.size and sdk.batch.delay are still the destination's general
-// defaults, they become 100000 records and 5 minutes. On arch-v2 the engine
+// The window is the SDK's batching on the classic engine: sdk.batch.size
+// and sdk.batch.delay left at the destination's general defaults become
+// 100000 records (about 64 MiB of typed OCSF) and 5 minutes, each on its own.
+// On arch-v2 the engine
 // batches with the pipeline's sdk.batch.* and sets the plugin's to 0, so this
 // changes nothing there (#3807, section 2b).
 func (d *Destination) openSecurityLake(ctx context.Context) error {
@@ -45,8 +46,15 @@ func (d *Destination) openSecurityLake(ctx context.Context) error {
 	}
 	d.lake = lake
 	b := &d.config.DestinationWithBatch
-	if b.BatchSize == defaultBatchSize && b.BatchDelay == defaultBatchDelay {
-		b.BatchSize, b.BatchDelay = securityLakeBatchSize, securityLakeBatchDelay
+	// Each default applies on its own: with only sdk.batch.delay set, the
+	// size would stay at 1000 records and busy pipelines would cut objects
+	// far below the 64 MiB the 100000-record default reaches (about 680
+	// bytes per typed event, conduit#3807).
+	if b.BatchSize == defaultBatchSize {
+		b.BatchSize = securityLakeBatchSize
+	}
+	if b.BatchDelay == defaultBatchDelay {
+		b.BatchDelay = securityLakeBatchDelay
 	}
 	sdk.Logger(ctx).Info().Ints("classes", cfg.SortedClasses()).Int("batch_size", b.BatchSize).Dur("batch_delay", b.BatchDelay).
 		Msg("layout security-lake: one object per class, region, account and event day, cut at 64 MiB")

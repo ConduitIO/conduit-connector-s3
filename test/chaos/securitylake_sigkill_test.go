@@ -45,7 +45,7 @@ import (
 // event is in the lake layout at least once.
 func TestSecurityLake_SIGKILL_MidWindow(t *testing.T) {
 	const (
-		lines  = 12000
+		lines  = 16000
 		window = 3 * time.Second
 	)
 	seed := int64(20261215)
@@ -62,7 +62,18 @@ func TestSecurityLake_SIGKILL_MidWindow(t *testing.T) {
 	h := newHarness(t)
 	h.prefix = "ext" // the layout writes under ext/<source>/<sourceVersion>/
 	h.parse = parseLakeObject
-	input := writeLakeInput(t, h.dir, lines)
+	// The input grows while the test runs (the file source tails it), so
+	// records reach the destination at a steady rate and fill several
+	// windows. A destination rate limit would not do this: it paces a batch
+	// inside one Write, whose records are then acked only at its end.
+	input := filepath.Join(h.dir, "input.jsonl")
+	if err := os.WriteFile(input, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stop := make(chan struct{})
+	written := make(chan error, 1)
+	go func() { written <- appendLakeInput(input, lines, 150, stop) }()
+	t.Cleanup(func() { close(stop) })
 	h.writePipeline(input, map[string]string{
 		"prefix":                 "",
 		"format":                 "parquet",
@@ -71,11 +82,6 @@ func TestSecurityLake_SIGKILL_MidWindow(t *testing.T) {
 		"securityLake.accountId": "123456789012",
 		"sdk.batch.size":         "100000",
 		"sdk.batch.delay":        window.String(),
-		// The rate limit paces the file source (by backpressure) at 600
-		// records a second; a burst of one window lets a window's records
-		// reach the destination as one batch, flushed by sdk.batch.delay.
-		"sdk.rate.perSecond": "600",
-		"sdk.rate.burst":     "1800",
 	})
 
 	midWindow := 0
@@ -112,6 +118,9 @@ func TestSecurityLake_SIGKILL_MidWindow(t *testing.T) {
 		t.Errorf("no kill landed inside a window")
 	}
 
+	if err := <-written; err != nil {
+		t.Fatalf("writing the input: %v", err)
+	}
 	final := h.start()
 	deadline := time.Now().Add(4 * time.Minute)
 	for coverage(h.scan(), lines) != lines && time.Now().Before(deadline) {
@@ -137,21 +146,41 @@ func TestSecurityLake_SIGKILL_MidWindow(t *testing.T) {
 	}
 }
 
-// writeLakeInput writes one OCSF 1.3.0 Authentication event per line; line i
-// has metadata.uid "line-<i>".
-func writeLakeInput(t *testing.T, dir string, n int) string {
-	p := filepath.Join(dir, "input.jsonl")
-	var b strings.Builder
-	for i := 1; i <= n; i++ {
-		fmt.Fprintf(&b, `{"class_uid":3002,"category_uid":3,"activity_id":1,"type_uid":300201,"severity_id":1,"time":%d,`+
-			`"metadata":{"version":"1.3.0","uid":"line-%06d","product":{"name":"chaos","vendor_name":"conduit"}},`+
-			`"cloud":{"provider":"AWS","account":{"uid":"123456789012"}},"unmapped":{"i":%d}}`+"\n",
-			int64(1797336000000)+int64(i), i, i)
+// lakeLine is OCSF 1.3.0 Authentication event i, with metadata.uid
+// "line-<i>".
+func lakeLine(i int) string {
+	return fmt.Sprintf(`{"class_uid":3002,"category_uid":3,"activity_id":1,"type_uid":300201,"severity_id":1,"time":%d,`+
+		`"metadata":{"version":"1.3.0","uid":"line-%06d","product":{"name":"chaos","vendor_name":"conduit"}},`+
+		`"cloud":{"provider":"AWS","account":{"uid":"123456789012"}},"unmapped":{"i":%d}}`+"\n",
+		int64(1797336000000)+int64(i), i, i)
+}
+
+// appendLakeInput appends n events to path at perSecond, in whole lines.
+func appendLakeInput(path string, n, perSecond int, stop <-chan struct{}) error {
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
 	}
-	if err := os.WriteFile(p, []byte(b.String()), 0o600); err != nil {
-		t.Fatal(err)
+	defer f.Close()
+	tick := time.NewTicker(100 * time.Millisecond)
+	defer tick.Stop()
+	per := perSecond / 10
+	for i := 1; i <= n; {
+		select {
+		case <-stop:
+			return nil
+		case <-tick.C:
+		}
+		var b strings.Builder
+		for k := 0; k < per && i <= n; k++ {
+			b.WriteString(lakeLine(i))
+			i++
+		}
+		if _, err := f.WriteString(b.String()); err != nil {
+			return err
+		}
 	}
-	return p
+	return nil
 }
 
 // parseLakeObject reads the line numbers of a lake object from its

@@ -55,8 +55,8 @@ func TestSecurityLake_OpenWritesNoProbe(t *testing.T) {
 }
 
 // The layout's window: sdk.batch.size and sdk.batch.delay left at the
-// destination's defaults become 100000 records and 5 minutes; explicit values
-// stay.
+// destination's defaults become 100000 records and 5 minutes, each on its own;
+// explicit values stay.
 func TestSecurityLake_BatchDefaults(t *testing.T) {
 	is := is.New(t)
 	store := &ignoringStore{}
@@ -80,6 +80,13 @@ func TestSecurityLake_BatchDefaults(t *testing.T) {
 	c = open(map[string]string{"sdk.batch.size": "50", "sdk.batch.delay": "10s"})
 	is.Equal(c.BatchSize, 50)
 	is.Equal(c.BatchDelay, 10*time.Second)
+	// each default on its own: a delay alone keeps the layout's size
+	c = open(map[string]string{"sdk.batch.delay": "10s"})
+	is.Equal(c.BatchSize, 100000)
+	is.Equal(c.BatchDelay, 10*time.Second)
+	c = open(map[string]string{"sdk.batch.size": "500"})
+	is.Equal(c.BatchSize, 500)
+	is.Equal(c.BatchDelay, 5*time.Minute)
 }
 
 // headerStore records the headers of every PutObject.

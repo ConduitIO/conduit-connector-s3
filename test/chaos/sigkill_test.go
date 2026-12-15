@@ -156,6 +156,13 @@ func (h *harness) writePipeline(input string, extraDest map[string]string) {
 		"format":              "json",
 	}
 	for k, v := range extraDest {
+		// An empty value removes the setting: Conduit's provisioning treats a
+		// pipeline file with an empty setting as changed on every start and
+		// recreates the pipeline, which drops its positions.
+		if v == "" {
+			delete(dest, k)
+			continue
+		}
 		dest[k] = v
 	}
 	keys := make([]string, 0, len(dest))
