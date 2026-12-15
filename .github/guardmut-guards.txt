@@ -3,10 +3,13 @@
 # here. The workflow also fails a PR that removes a line unless its body has
 # `guardmut-removed: <reason>`.
 # Sorted; one name per line.
+ack-from-own-run-only
 conditional-write-probe
 cursor-inside-object
 cursor-needs-reader
 delete-after-final-ack
+empty-object-counts-as-done
+foreign-object-stops
 last-record-carries-object-position
 listing-refuses-notification-position
 mode-switch-holds-tracked-uploads

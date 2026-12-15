@@ -356,12 +356,19 @@ specification:
     - Notifications are read from `notifications.queueURL` in the configured `notifications.envelope`: `direct` (S3 to
       SQS, or SNS with raw message delivery), `sns` (SNS's envelope) or `eventbridge`. Keys are URL-decoded for S3 and
       SNS bodies and taken as they are from EventBridge, which does not encode them. Only `ObjectCreated` and
-      `ObjectRemoved` events name objects to deliver; any other event, a body in another envelope, or an event for
-      another bucket stops the source with `s3.notification.unparseable`, and the message is not deleted.
+      `ObjectRemoved` events name objects to deliver; any other event or a body in another envelope stops the source
+      with `s3.notification.unparseable`, and the message is not deleted.
     - A message is deleted only after every record of every object it names is acknowledged. While its objects are
       read, its visibility is extended, at most to 12 hours from its first receive (the time already spent counts). A
-      message received again is recognized by its id and not read again. An old receipt handle can still delete a
-      message, so the source relies on its ack gate and on one consumer per queue: run one pipeline per queue.
+      message received again is recognized by its id and not read again. An object that a reader splits into no record
+      counts as handled once read, so a message whose objects are all empty is deleted at once.
+    - An old receipt handle can still delete a message, so the source relies on its ack gate and on one consumer per
+      queue: run one pipeline per queue. Each run of the source writes a random run nonce into its positions and
+      deletes a message only on the acknowledgment of a record it emitted itself, so a late acknowledgment of a record
+      from an earlier run never deletes a message the current run has in flight. A notification for an object outside
+      `aws.bucket` and `prefix` means the queue is shared or misrouted: the source stops with
+      `s3.notification.foreign_object` and keeps the message rather than delete another consumer's notification.
+      Route only this source's bucket and prefix to its queue.
     - A notified object version that cannot be read stops the source with `s3.notification.object_missing` (or
       `s3.notification.object_overwritten` in an unversioned bucket declared immutable). It is never skipped.
     - At `Open`, and every `notifications.verifyInterval`, the queue and routing are checked: a FIFO queue or missing

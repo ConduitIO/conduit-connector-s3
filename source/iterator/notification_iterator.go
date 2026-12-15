@@ -16,6 +16,8 @@ package iterator
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -49,6 +51,11 @@ var (
 	ErrObjectOverwritten = errors.New("s3.notification.object_overwritten")
 	// ErrSetLimit: the delivered set would pass reconcile.maxTracked.
 	ErrSetLimit = errors.New("s3.reconcile.set_limit")
+	// ErrForeignObject: a message names an object outside the source's
+	// bucket or prefix. The queue is shared with another consumer or
+	// misrouted; deleting the message could drop another pipeline's
+	// notification, so the source stops and keeps it.
+	ErrForeignObject = errors.New("s3.notification.foreign_object")
 )
 
 // maxVisibility is SQS's cap on a message's total visibility, counted from
@@ -91,7 +98,27 @@ type inflight struct {
 	queue        string
 	handle       string
 	firstReceive time.Time
-	count        int // records whose final ack deletes it
+	count        int    // objects the message names for this source
+	read         int    // objects read so far, in index order
+	empty        []bool // objects that turned out to yield no record
+	acked        int    // the highest object index acked, -1 before any
+}
+
+// done reports whether every object of the message is durably handled:
+// every object is read, and every object after the highest acked one
+// yields no record. Acks are ordered, so the ack of object i covers every
+// record of the objects before it; an object with no record has nothing to
+// ack.
+func (f *inflight) done() bool {
+	if f.read < f.count {
+		return false
+	}
+	for i := f.count - 1; i > f.acked; i-- {
+		if !f.empty[i] {
+			return false
+		}
+	}
+	return true
 }
 
 type pendingObject struct {
@@ -125,6 +152,9 @@ type NotificationIterator struct {
 	s3   *s3.Client
 	log  *zerolog.Logger
 	snap *SnapshotIterator
+	// run is this iterator's nonce, written into every message-origin
+	// position; an ack carrying another run's nonce deletes nothing.
+	run uint64
 
 	// state: W, the last receive, the delivered set (only the Next path
 	// changes it)
@@ -160,7 +190,7 @@ func NewNotificationIterator(cfg NotificationConfig, sqsc SQSAPI, s3c *s3.Client
 		cfg.Visibility = 5 * time.Minute
 	}
 	n := &NotificationIterator{cfg: cfg, sqs: sqsc, s3: s3c, log: log, inflight: map[string]*inflight{},
-		inD: map[position.Hash]struct{}{}, stop: make(chan struct{}), done: make(chan struct{}), lastVerify: cfg.Now()}
+		inD: map[position.Hash]struct{}{}, stop: make(chan struct{}), done: make(chan struct{}), lastVerify: cfg.Now(), run: newRun()}
 	if state.Snapshot != nil {
 		var resume *position.SnapshotV2
 		if !state.Snapshot.Cut.IsZero() {
@@ -176,6 +206,19 @@ func NewNotificationIterator(cfg NotificationConfig, sqsc SQSAPI, s3c *s3.Client
 	}
 	go n.extend()
 	return n
+}
+
+// newRun returns a random non-zero run nonce.
+func newRun() uint64 {
+	var b [8]byte
+	for {
+		if _, err := rand.Read(b[:]); err != nil {
+			panic(fmt.Sprintf("crypto/rand failed: %v", err)) // never fails on supported platforms
+		}
+		if r := binary.BigEndian.Uint64(b[:]); r != 0 {
+			return r
+		}
+	}
 }
 
 func (n *NotificationIterator) addDelivered(d position.Delivered) {
@@ -315,11 +358,17 @@ func (n *NotificationIterator) accept(ctx context.Context, q string, m sqstypes.
 	}
 	var objs []pendingObject
 	for _, ev := range msg.Events {
-		if ev.Bucket != n.cfg.Bucket {
-			return fmt.Errorf("%w: message id %s names an object in another bucket; the queue must receive this bucket's notifications only", notify.ErrUnparseable, id)
+		if config.IsProbeKey(ev.Key) {
+			continue // the route check's own probe object
 		}
-		if !hasPrefix(ev.Key, n.cfg.Prefix) || config.IsProbeKey(ev.Key) {
-			continue // not this source's objects
+		// Invariant 3: one consumer per queue. A notification for an object
+		// outside this source's bucket or prefix belongs to someone else (a
+		// shared or misrouted queue); deleting it would drop it for its
+		// owner, so the source stops and the message stays.
+		// guard: foreign-object-stops tests=TestNotification_ForeignObjectStops
+		if ev.Bucket != n.cfg.Bucket || !hasPrefix(ev.Key, n.cfg.Prefix) {
+			return fmt.Errorf("%w: message id %s names an object (key hash %s) outside bucket %q and prefix %q; the queue must carry this source's notifications only, and no other consumer may read it",
+				ErrForeignObject, id, logsafe.KeyHash([]byte(ev.Key)), n.cfg.Bucket, n.cfg.Prefix)
 		}
 		h := position.DeliveredHash(ev.Key, ev.VersionID)
 		if _, dup := n.inD[h]; dup {
@@ -331,10 +380,10 @@ func (n *NotificationIterator) accept(ctx context.Context, q string, m sqstypes.
 		// Every object it names was delivered by an earlier record (or is
 		// not this source's): that record's own message or position covers
 		// it, so this message carries nothing.
-		return n.deleteNow(ctx, q, handle, id, "every object it names is delivered already or outside the prefix")
+		return n.deleteNow(ctx, q, handle, id, "every object it names is delivered already")
 	}
 	n.mu.Lock()
-	n.inflight[id] = &inflight{queue: q, handle: handle, firstReceive: firstReceive(m, n.cfg.Now()), count: len(objs)}
+	n.inflight[id] = &inflight{queue: q, handle: handle, firstReceive: firstReceive(m, n.cfg.Now()), count: len(objs), empty: make([]bool, len(objs)), acked: -1}
 	n.mu.Unlock()
 	n.pending = append(n.pending, objs...)
 	return nil
@@ -396,6 +445,11 @@ func (n *NotificationIterator) NextObject(ctx context.Context) (Object, error) {
 		return Object{}, n.fail(err)
 	}
 	n.pending = n.pending[1:]
+	n.mu.Lock()
+	if f, ok := n.inflight[p.msgID]; ok {
+		f.read++
+	}
+	n.mu.Unlock()
 	return o, nil
 }
 
@@ -446,7 +500,7 @@ func (n *NotificationIterator) read(ctx context.Context, p pendingObject) (Objec
 	}
 	n.addDelivered(position.Delivered{Modified: modified.UTC().Truncate(time.Millisecond), Hash: h})
 	pos, err := position.NotificationV4{
-		W: n.w, LastReceive: n.lastReceive, Origin: position.OriginMessage, MessageID: p.msgID,
+		W: n.w, LastReceive: n.lastReceive, Origin: position.OriginMessage, Run: n.run, MessageID: p.msgID,
 		ObjectIndex: uint64(p.index), Delivered: n.delivered, //nolint:gosec // an index, never negative
 	}.ToRecordPosition()
 	if err != nil {
@@ -478,32 +532,77 @@ func (n *NotificationIterator) Ack(ctx context.Context, p opencdc.Position) erro
 	if st.Origin != position.OriginMessage {
 		return nil
 	}
+	// Invariant 1: only a record this run emitted can delete. A record
+	// from an earlier run names the same message id, but this run may have
+	// received the message again and still have its objects in flight.
+	// guard: ack-from-own-run-only tests=TestNotification_AckFromEarlierRunDeletesNothing
+	if st.Run != n.run {
+		return nil
+	}
 	n.mu.Lock()
 	f, ok := n.inflight[st.MessageID]
-	// Only a message this iterator holds can be deleted. An ack of a record
-	// from an earlier run, or after Stop (which forgets every message),
-	// deletes nothing: the message is received again and its objects
-	// delivered again, a duplicate, never a delete of work in flight.
+	// Only a message this iterator holds can be deleted. An ack after Stop
+	// (which forgets every message) deletes nothing: the message is received
+	// again and its objects delivered again, a duplicate, never a delete of
+	// work in flight.
 	if !ok {
 		n.mu.Unlock()
 		return nil
 	}
+	if i := int(st.ObjectIndex); i > f.acked { //nolint:gosec // an index below count
+		f.acked = i
+	}
+	n.mu.Unlock()
+	n.deleteIfDone(ctx, st.MessageID)
+	return nil
+}
+
+// EmptyObject records that the reader split o into no record. Such an
+// object is handled as soon as it is read: with nothing to ack, it would
+// otherwise hold its message forever (and redeliver the message's other
+// objects every time it reappeared).
+func (n *NotificationIterator) EmptyObject(ctx context.Context, o Object) {
+	if !position.IsNotification(o.Record.Position) {
+		return
+	}
+	st, err := position.ParseNotification(o.Record.Position)
+	if err != nil || st.Origin != position.OriginMessage || st.Run != n.run {
+		return
+	}
+	n.mu.Lock()
+	f, ok := n.inflight[st.MessageID]
+	if !ok || int(st.ObjectIndex) >= f.count { //nolint:gosec // an index
+		n.mu.Unlock()
+		return
+	}
+	// Invariant 1: an object with no record is done once read; the message
+	// is deleted when every object with records is acked.
+	// guard: empty-object-counts-as-done tests=TestNotification_EmptyObjects
+	f.empty[st.ObjectIndex] = true
+	n.mu.Unlock()
+	n.deleteIfDone(ctx, st.MessageID)
+}
+
+// deleteIfDone deletes the message id once every object it names is
+// durably handled (inflight.done).
+func (n *NotificationIterator) deleteIfDone(ctx context.Context, id string) {
+	n.mu.Lock()
+	f, ok := n.inflight[id]
 	// Invariant 1: delete only after every record of every object the
 	// message names is acked.
 	// guard: delete-after-final-ack tests=TestNotification_DeletedOnlyAfterFinalAck
-	if st.ObjectIndex != uint64(f.count-1) { //nolint:gosec // count >= 1
+	if !ok || !f.done() {
 		n.mu.Unlock()
-		return nil
+		return
 	}
-	delete(n.inflight, st.MessageID)
+	delete(n.inflight, id)
 	q, handle := f.queue, f.handle
 	n.mu.Unlock()
 	if _, err := n.sqs.DeleteMessage(ctx, &sqs.DeleteMessageInput{QueueUrl: aws.String(q), ReceiptHandle: aws.String(handle)}); err != nil {
 		// Its objects are acked, so a failed delete only means the message
 		// comes again: its objects are delivered again (duplicates).
-		n.log.Warn().Err(err).Str("message_id", st.MessageID).Msg("could not delete a notification whose objects are all acked; it will be received and delivered again")
+		n.log.Warn().Err(err).Str("message_id", id).Msg("could not delete a notification whose objects are all handled; it will be received and delivered again")
 	}
-	return nil
 }
 
 // extend keeps in-flight messages invisible, within SQS's cap of 12 hours

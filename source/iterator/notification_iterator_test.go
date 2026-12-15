@@ -343,23 +343,119 @@ func TestNotification_ObjectMissingStops(t *testing.T) {
 	_ = a
 }
 
-func TestNotification_OtherBucketAndPrefix(t *testing.T) {
+// One consumer per queue: a notification for an object outside the bucket
+// or prefix means the queue is shared or misrouted. Deleting it would drop
+// it for its owner, so the source stops and the message stays.
+func TestNotification_ForeignObjectStops(t *testing.T) {
+	for name, ev := range map[string]func(h *notifHarness) string{
+		"other prefix": func(h *notifHarness) string { return s3Event("b", h.m.put("out/b", 0)) },
+		"other bucket": func(h *notifHarness) string { return s3Event("another-bucket", h.m.put("in/c", 0)) },
+		"mixed":        func(h *notifHarness) string { return s3Event("b", h.m.put("in/d", 0), h.m.put("out/e", 0)) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			is := is.New(t)
+			h := newNotifHarness(t)
+			h.cfg.Prefix = "in/"
+			h.q.send(ev(h))
+			n := h.open(h.watching())
+			ctx := context.Background()
+			is.True(n.HasNext(ctx))
+			_, err := n.Next(ctx)
+			is.True(errors.Is(err, ErrForeignObject))
+			is.Equal(h.q.live(), 1)
+			is.Equal(len(h.q.deletes), 0)
+		})
+	}
+}
+
+// A record emitted by an earlier run carries that run's nonce. Its ack must
+// not delete the message this run received again and still has in flight.
+func TestNotification_AckFromEarlierRunDeletesNothing(t *testing.T) {
 	is := is.New(t)
 	h := newNotifHarness(t)
-	h.cfg.Prefix = "in/"
-	in, out := h.m.put("in/a", 0), h.m.put("out/b", 0)
-	h.q.send(s3Event("b", out))
-	h.q.send(s3Event("b", in))
-	n := h.open(h.watching())
-	recs := drain(t, n)
-	is.Equal(len(recs), 1)
-	is.Equal(string(recs[0].Key.Bytes()), "in/a")
-
-	h.q.send(s3Event("another-bucket", in))
+	h.q.send(s3Event("b", h.m.put("a", 0), h.m.put("c", 0)))
 	ctx := context.Background()
-	is.True(n.HasNext(ctx))
-	_, err := n.Next(ctx)
-	is.True(errors.Is(err, notify.ErrUnparseable))
+
+	first := h.open(h.watching())
+	old := drain(t, first)
+	is.Equal(len(old), 2)
+
+	h.m.advance(10 * time.Second) // visibility runs out; another run receives it
+	second := h.open(h.watching())
+	recs := drain(t, second)
+	is.Equal(len(recs), 2)
+
+	is.NoErr(second.Ack(ctx, old[1].Position)) // the earlier run's final ack, late
+	is.Equal(len(h.q.deletes), 0)
+	is.Equal(h.q.live(), 1)
+
+	is.NoErr(second.Ack(ctx, recs[0].Position))
+	is.Equal(len(h.q.deletes), 0)
+	is.NoErr(second.Ack(ctx, recs[1].Position))
+	is.Equal(len(h.q.deletes), 1)
+	is.Equal(h.q.live(), 0)
+}
+
+// putNotifBody writes key with body and returns the version as an event names it.
+func putNotifBody(h *notifHarness, key, body string) *mVersion {
+	v := h.m.put(key, 0)
+	h.m.mu.Lock()
+	v.body = body
+	h.m.mu.Unlock()
+	return &mVersion{id: v.id, etag: v.etag, modified: v.modified, body: key + "#x"}
+}
+
+func drainReader(t *testing.T, r *ReaderIterator) []opencdc.Record {
+	t.Helper()
+	ctx := context.Background()
+	var recs []opencdc.Record
+	for r.HasNext(ctx) {
+		rec, err := r.Next(ctx)
+		if errors.Is(err, sdk.ErrBackoffRetry) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("next: %v", err)
+		}
+		recs = append(recs, rec)
+	}
+	return recs
+}
+
+// An object the reader splits into no record has nothing to ack. It counts
+// as handled once read, in ack order: the message goes once every object
+// with records is acked, and at once when every object is empty.
+func TestNotification_EmptyObjects(t *testing.T) {
+	jsonl := reader.Config{Format: reader.FormatJSONL, Compression: reader.CompressionNone, MaxRecordBytes: 1 << 20}
+	for _, tc := range []struct {
+		name   string
+		bodies []string
+		acks   int // records to ack before the delete
+	}{
+		{"empty last object", []string{"{\"i\":0}\n", ""}, 1},
+		{"empty middle object", []string{"{\"i\":0}\n", "", "{\"i\":1}\n"}, 2},
+		{"every object empty", []string{"", ""}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			is := is.New(t)
+			h := newNotifHarness(t)
+			var vs []*mVersion
+			for i, b := range tc.bodies {
+				vs = append(vs, putNotifBody(h, fmt.Sprintf("k%d", i), b))
+			}
+			h.q.send(s3Event("b", vs...))
+			n := h.open(h.watching())
+			recs := drainReader(t, NewReaderIterator(jsonl, "b", h.m.client(), n, nil, nil))
+			is.Equal(len(recs), tc.acks)
+			ctx := context.Background()
+			for _, r := range recs {
+				is.Equal(len(h.q.deletes), 0) // this record is not acked yet
+				is.NoErr(n.Ack(ctx, r.Position))
+			}
+			is.Equal(len(h.q.deletes), 1)
+			is.Equal(h.q.live(), 0)
+		})
+	}
 }
 
 func TestNotification_SetLimit(t *testing.T) {
