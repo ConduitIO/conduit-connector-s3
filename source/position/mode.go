@@ -24,9 +24,9 @@ import (
 // after the snapshot's last key are not delivered, so no watermark is safe.
 var ErrModeSwitchMidSnapshot = errors.New("s3.notification.mode_switch_mid_snapshot")
 
-// ErrModeSwitchUnsupported is the stable error code of a saved position the
-// configured mode cannot continue from: a notification position in listing
-// mode, or a v0.9.x change capture position in notification mode.
+// ErrModeSwitchUnsupported is the stable error code of a notification
+// position opened in listing mode. (A listing position opened in
+// notification mode is ErrModeSwitchRequiresReset.)
 var ErrModeSwitchUnsupported = errors.New("s3.source.mode_switch_unsupported")
 
 // ErrModeSwitchRequiresReset is the stable error code of a listing change
