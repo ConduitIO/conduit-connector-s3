@@ -15,6 +15,7 @@ require (
 	github.com/conduitio/conduit-connector-protocol v0.12.1
 	github.com/conduitio/conduit-connector-sdk v0.18.2
 	github.com/google/uuid v1.6.0
+	github.com/iskorotkov/avro/v2 v2.34.0
 	github.com/matryer/is v1.4.1
 	github.com/rs/zerolog v1.35.1
 	github.com/xitongsys/parquet-go v1.6.2
@@ -58,7 +59,6 @@ require (
 	github.com/hashicorp/go-plugin v1.8.0 // indirect
 	github.com/hashicorp/yamux v0.1.2 // indirect
 	github.com/huandu/xstrings v1.5.0 // indirect
-	github.com/iskorotkov/avro/v2 v2.34.0 // indirect
 	github.com/jpillora/backoff v1.1.0 // indirect
 	github.com/json-iterator/go v1.1.12 // indirect
 	github.com/klauspost/compress v1.20.3 // indirect

@@ -44,6 +44,8 @@ func makeParquetBytes(records []opencdc.Record, c Compression) ([]byte, error) {
 		pw.CompressionType = parquet.CompressionCodec_UNCOMPRESSED
 	case CompressionSnappy:
 		pw.CompressionType = parquet.CompressionCodec_SNAPPY
+	case CompressionZstd:
+		pw.CompressionType = parquet.CompressionCodec_ZSTD
 	default:
 		pw.CompressionType = parquet.CompressionCodec_GZIP
 	}

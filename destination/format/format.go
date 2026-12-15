@@ -22,6 +22,7 @@ import (
 	"strings"
 
 	"github.com/conduitio/conduit-commons/opencdc"
+	"github.com/conduitio/conduit-connector-s3/destination/format/typedparquet"
 	"github.com/conduitio/conduit-connector-s3/internal/logsafe"
 )
 
@@ -59,6 +60,8 @@ const (
 	CompressionGzip    Compression = "gzip"
 	// CompressionSnappy is only valid for parquet.
 	CompressionSnappy Compression = "snappy"
+	// CompressionZstd is only valid for parquet.
+	CompressionZstd Compression = "zstd"
 )
 
 // Config keys of the settings validated here, for error messages.
@@ -67,6 +70,7 @@ const (
 	ConfigKeyBytearraySeparator = "format.bytearray.separator"
 	ConfigKeyBytearrayExtension = "format.bytearray.extension"
 	ConfigKeyCompression        = "compression"
+	ConfigKeyParquetTyped       = "format.parquet.typed"
 )
 
 // Stable error codes of records the encoders refuse. They start the error
@@ -136,6 +140,15 @@ type Encoder struct {
 	// Extension of bytearray objects, without the leading dot.
 	Extension   string
 	Compression Compression
+	// ParquetTyped writes Parquet with a typed payload column taken from the
+	// record's payload schema (format.parquet.typed). Every record of one
+	// object has the schema in Typed, which the destination sets per object.
+	ParquetTyped bool
+	Typed        *typedparquet.Schema
+	// TypedRefusal, when set, refuses every record: the destination could
+	// not give this record a typed schema (none, or one with no exact
+	// Parquet type).
+	TypedRefusal *typedparquet.Error
 }
 
 // NewEncoder validates the format options and returns the encoder. separator
@@ -149,13 +162,13 @@ func NewEncoder(f Format, separator, extension string, c Compression) (Encoder, 
 	e := Encoder{Format: f, Compression: c}
 	switch c {
 	case CompressionDefault, CompressionNone, CompressionGzip:
-	case CompressionSnappy:
+	case CompressionSnappy, CompressionZstd:
 		if f != Parquet {
 			return Encoder{}, fmt.Errorf("%s: %q is only supported with format parquet; use none or gzip with format %s",
 				ConfigKeyCompression, c, f)
 		}
 	default:
-		return Encoder{}, fmt.Errorf("%s: unsupported value %q (use none or gzip, or snappy with format parquet)", ConfigKeyCompression, c)
+		return Encoder{}, fmt.Errorf("%s: unsupported value %q (use none or gzip, or snappy or zstd with format parquet)", ConfigKeyCompression, c)
 	}
 	if f == ByteArray {
 		sep, err := unescape(separator)
@@ -317,6 +330,21 @@ func (e Encoder) Check(r opencdc.Record) error {
 			}
 		}
 	case Parquet:
+		if e.ParquetTyped {
+			if e.TypedRefusal != nil {
+				return e.TypedRefusal
+			}
+			// guard: typed-parquet-needs-schema tests=TestEncoder_TypedWithoutSchemaRefused pkgs=./destination/format
+			if e.Typed == nil {
+				return fmt.Errorf("%s: format.parquet.typed needs the record's payload schema and none was resolved", typedparquet.CodeSchemaMissing)
+			}
+			// Invariant 6: a value that does not fit its column exactly is
+			// refused, never coerced.
+			// guard: typed-parquet-value-check tests=TestEncoder_TypedRefusesMismatch pkgs=./destination/format
+			if err := e.Typed.Check(r); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
@@ -326,6 +354,13 @@ func (e Encoder) encode(records []opencdc.Record) ([]byte, error) {
 	var err error
 	switch e.Format {
 	case Parquet:
+		if e.ParquetTyped {
+			if e.Typed == nil {
+				return nil, fmt.Errorf("%s: no payload schema for typed Parquet", typedparquet.CodeSchemaMissing)
+			}
+			b, err = e.Typed.Encode(records, typedparquet.Codec(e.compression()))
+			break
+		}
 		b, err = makeParquetBytes(records, e.compression())
 	case JSON:
 		b, err = makeJSONBytes(records)
