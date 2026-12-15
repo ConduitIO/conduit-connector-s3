@@ -267,7 +267,7 @@ func (d *parquetDecoder) load(rg int) error {
 		return d.failAt(rg, "", "the row group has a negative row count")
 	}
 	// Invariant 6 and the memory bound, before anything is allocated.
-	// guard: parquet-row-group-checked tests=TestParquet_RowGroupChecks
+	// guard: parquet-row-group-checked tests=TestParquet_RowGroupChecks|TestParquet_ShortNestedLeafFails
 	if err := d.checkRowGroup(rg, m); err != nil {
 		return err
 	}
@@ -289,7 +289,7 @@ func (d *parquetDecoder) load(rg int) error {
 		cols = append(cols, &columnCursor{data: data})
 		// Invariant 6: a column that decodes to fewer (or more) values than
 		// the row group has rows is never padded or cut to fit.
-		// guard: parquet-column-length tests=TestParquet_ShortColumnFails
+		// guard: parquet-column-length tests=TestParquet_ShortColumnFails|TestParquet_ShortNestedLeafFails
 		if int64(data.Len()) != rows {
 			d.cols = cols
 			return d.failAt(rg, d.names[i], fmt.Sprintf("the column decodes to %d values, the row group has %d rows", data.Len(), rows))
