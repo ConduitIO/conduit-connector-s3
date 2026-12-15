@@ -44,3 +44,11 @@ services:
       timeout: 5s
       retries: 20
       start_period: 10s
+  # ElasticMQ is the SQS-compatible queue of the notification-mode chaos test
+  # (test/chaos, TestNotification_SIGKILL_MidPassAndInFlight). It speaks the
+  # SQS JSON protocol the AWS SDK v2 uses. Pinned by index digest (tag
+  # 1.6.12).
+  elasticmq:
+    image: softwaremill/elasticmq-native:1.6.12@sha256:50c05a4068d124e355edd105ce6c16c2209cf19673ee0cdc069ba95e6a549e2a
+    ports:
+      - "9324:9324"

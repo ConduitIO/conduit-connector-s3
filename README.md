@@ -363,21 +363,46 @@ Rollback: a position inside an object has a new format (v3). An older connector 
 `s3.source.position_invalid` instead of skipping the rest of the object; positions of an object's last record, and
 every position of the default reader, keep the format older connectors read.
 
-### Notification mode (not available yet)
+### Notification mode
 
-`mode: notifications` will read S3 event notifications from SQS and reconcile them against the bucket listing from a
+`mode: notifications` reads S3 event notifications from SQS and reconciles them against the bucket listing from a
 committed watermark (design: ConduitIO/conduit `docs/design-documents/20261214-security-data-connectors.md`, section
-1b). It lands in parts, and until all of them are in, `mode: notifications` is refused with
-`s3.source.config_invalid`. Its settings (`notifications.*`, `reconcile.*`) are already checked:
+1b). Its settings are checked before anything runs:
 
 - `notifications.reconcile: none` needs `notifications.allowUnreconciled: true`, because an object whose
   notification is lost is then never delivered;
 - `notifications.routeCheck: skip` needs reconciliation;
-- `reconcile.producer` `cloudtrail`, `vpc-flow-logs` and `logpush` are refused with
-  `s3.reconcile.producer_unverified` until each producer's key layout has been verified against real objects;
-  `reconcile.prefixTemplate` is allowed only for those.
+- `reconcile.producer` is required. Only `other` is accepted today: `cloudtrail`, `vpc-flow-logs` and `logpush` are
+  refused with `s3.reconcile.producer_unverified` until each producer's key layout has been verified against real
+  objects, and `reconcile.prefixTemplate` is allowed only for those.
 
-What is in place so far (intake; reconciliation comes next):
+Reconciliation (on by default) finds the objects whose notification was lost: a purged queue, an expired message, a
+routing change, downtime longer than the queue keeps messages.
+
+- The position holds a watermark W: every object last modified before W has been delivered. Every
+  `reconcile.interval`, a pass lists the prefix and delivers every object version modified from W minus
+  `reconcile.margin` up to the store's clock minus `reconcile.settle` that no record delivered yet. W moves to that
+  target only with the pass's last record, so it is committed only after every record of the pass is acknowledged.
+  A crash mid-pass restarts from the old W and repeats the pass: duplicates, never a skip. Records read for
+  notifications in the meantime carry the last committed W.
+- W never passes the start of a multipart upload still in progress, because S3 stamps the completed object with
+  the upload's start time. An upload in progress longer than `cdc.maxPendingUploadAge` stops the source with
+  `s3.source.upload_past_max_age`, unless `cdc.allowMissedUploads` is set.
+- Each position carries the set of object versions delivered since W minus `reconcile.margin` (about 20 bytes
+  each), so neither a pass nor a duplicate notification delivers one twice. Entries are dropped as W moves. When
+  the set is three quarters of `reconcile.maxTracked`, a pass runs early; if a pass that moved W leaves it full,
+  the source stops with `s3.reconcile.set_limit`.
+- With `reconcile.producer: other`, every pass lists the whole prefix. `Open` refuses a prefix holding more than
+  `reconcile.maxListedObjects` object versions and delete markers, and a pass that finds more stops; both with
+  `s3.reconcile.unbounded_listing`. Use a narrow prefix, or expire noncurrent versions.
+- For a write-time producer with `reconcile.prefixTemplate` (none is verified yet), a pass lists the date prefixes
+  from the date of W minus `reconcile.margin`, less `reconcile.templateTolerance`, to today plus the tolerance, and
+  every notified key whose date is further than the tolerance from its event time, earlier or later, stops the
+  source with `s3.reconcile.template_mismatch`.
+- Deletes are reconciled from delete markers. A permanent delete of a version leaves no marker and is not found by
+  reconciliation.
+
+Intake:
 
 - Notifications are read from `notifications.queueURL` in the configured `notifications.envelope`: `direct` (S3 to
   SQS, or SNS with raw message delivery), `sns` (SNS's envelope) or `eventbridge`. Keys are URL-decoded for S3 and
@@ -411,9 +436,14 @@ What is in place so far (intake; reconciliation comes next):
 
 Positions of notification mode have a new format (v4). Listing mode refuses one with
 `s3.source.mode_switch_unsupported`; a connector older than this one refuses it with `s3.source.position_invalid`.
-Switching a listing pipeline to notification mode will start from its change capture position (the watermark at
-its settled cut, held below every tracked multipart upload); a listing snapshot in progress is refused with
-`s3.notification.mode_switch_mid_snapshot`, and a v0.9.x position with `s3.source.mode_switch_unsupported`.
+
+**Switching from listing mode requires a reset.** A listing pipeline in change capture cannot switch to
+notification mode in place: `Open` refuses its position with `s3.source.mode_switch_requires_reset`, and a listing
+snapshot in progress with `s3.notification.mode_switch_mid_snapshot`. Reset the pipeline's position; notification
+mode then starts from a new snapshot, and objects already delivered are delivered again. The reason is listing
+mode's gap (see _Change Data Capture (CDC)_ above): an object that becomes visible in a listing more than
+`lookbackPeriod` after its `LastModified` can be missed, and notification mode starting at the listing watermark
+would never deliver it. Decided by DeVaris on 2026-12-15.
 
 ### Record Keys
 
@@ -846,8 +876,7 @@ pipelines:
           # How the source finds new objects. listing (the default) lists the
           # bucket every pollingPeriod. notifications reads S3 event
           # notifications from an SQS queue and reconciles against the bucket
-          # listing. Not available yet: notifications is refused with the error
-          # code s3.source.config_invalid.
+          # listing (see "Notification mode").
           # Type: string
           # Required: no
           mode: "listing"
@@ -961,6 +990,13 @@ pipelines:
           # Type: duration
           # Required: no
           reconcile.margin: "5m"
+          # The most object versions and delete markers under the prefix that
+          # reconciliation lists in full each pass. Open refuses a larger
+          # prefix, and a pass that finds more stops, with
+          # s3.reconcile.unbounded_listing.
+          # Type: int
+          # Required: no
+          reconcile.maxListedObjects: "100000"
           # The largest delivered set kept in every position (about 20 bytes per
           # object version delivered since the watermark). Over it the source
           # runs a pass early; if that does not bring it under, it stops with

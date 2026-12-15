@@ -290,34 +290,23 @@ func TestStartNotifications(t *testing.T) {
 			t.Fatalf("%+v %v", n, err)
 		}
 	})
-	t.Run("a v0.9.x change capture position is refused", func(t *testing.T) {
-		_, err := StartNotifications(parse("v1-cdc"))
-		if !errors.Is(err, ErrModeSwitchUnsupported) {
-			t.Fatalf("%v", err)
-		}
-	})
+	// DeVaris, 2026-12-15: a listing change capture position is refused in
+	// notification mode; the user resets to a new snapshot.
+	for _, name := range []string{"v1-cdc", "v2-cdc", "v3-cursor"} {
+		t.Run("a listing change capture position requires a reset: "+name, func(t *testing.T) {
+			n, err := StartNotifications(parse(name))
+			if !errors.Is(err, ErrModeSwitchRequiresReset) || n.Snapshot != nil || !n.W.IsZero() {
+				t.Fatalf("%+v %v", n, err)
+			}
+			if !strings.Contains(err.Error(), "reset the pipeline's position") {
+				t.Fatalf("the error does not say how to fix it: %v", err)
+			}
+		})
+	}
 	t.Run("a listing snapshot in progress is refused", func(t *testing.T) {
 		_, err := StartNotifications(parse("v2-snapshot"))
 		if !errors.Is(err, ErrModeSwitchMidSnapshot) {
 			t.Fatalf("%v", err)
-		}
-	})
-	t.Run("listing change capture: W at S, held below a tracked upload", func(t *testing.T) {
-		// The recorded CDC position has S at t0 and an upload initiated an
-		// hour before: its completed object is stamped t0 - 1h, below S and
-		// not delivered, so W must not pass it.
-		n, err := StartNotifications(parse("v2-cdc"))
-		if err != nil || n.Snapshot != nil {
-			t.Fatalf("%+v %v", n, err)
-		}
-		if want := t0.Add(-time.Hour); !n.W.Equal(want) {
-			t.Fatalf("W = %v, want %v", n.W, want)
-		}
-	})
-	t.Run("the object position of a cursor", func(t *testing.T) {
-		n, err := StartNotifications(parse("v3-cursor"))
-		if err != nil || !n.W.Equal(t0.Add(-time.Hour)) {
-			t.Fatalf("%+v %v", n, err)
 		}
 	})
 	t.Run("a v4 position continues as is", func(t *testing.T) {

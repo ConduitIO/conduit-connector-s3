@@ -146,12 +146,11 @@ func notifConfig() Config {
 	c.ReconcileMargin = 5 * time.Minute
 	c.ReconcileSettle = 5 * time.Minute
 	c.ReconcileMaxTracked = 16384
+	c.ReconcileMaxListedObjects = 100000
 	return c
 }
 
-// Notification mode is refused until intake and reconciliation are in, but
-// its settings are checked first, so the refusals that guard against loss
-// keep their own codes.
+// The refusals that guard against loss keep their own codes.
 func TestConfig_Validate_Notifications(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -159,14 +158,14 @@ func TestConfig_Validate_Notifications(t *testing.T) {
 		code error
 		want string
 	}{
-		{"a complete configuration is refused as not available yet", func(*Config) {}, ErrConfigInvalid, "not supported yet"},
+		{"a complete configuration is accepted", func(*Config) {}, nil, ""},
 		{"no queue", func(c *Config) { c.NotificationsQueueURL = "" }, ErrConfigInvalid, "queueURL"},
 		{"envelope never guessed", func(c *Config) { c.NotificationsEnvelope = "" }, ErrConfigInvalid, "never guessed"},
 		{"unknown envelope", func(c *Config) { c.NotificationsEnvelope = "kinesis" }, ErrConfigInvalid, "envelope"},
 		{"reconcile off without the opt-in", func(c *Config) { c.NotificationsReconcile = "none" }, ErrConfigInvalid, "allowUnreconciled"},
 		{"reconcile off with the opt-in", func(c *Config) {
 			c.NotificationsReconcile, c.NotificationsAllowUnreconciled = "none", true
-		}, ErrConfigInvalid, "not supported yet"},
+		}, nil, ""},
 		{"route check skipped without reconciliation", func(c *Config) {
 			c.NotificationsReconcile, c.NotificationsAllowUnreconciled, c.NotificationsRouteCheck = "none", true, "skip"
 		}, ErrConfigInvalid, "routeCheck skip requires reconciliation"},
@@ -177,6 +176,8 @@ func TestConfig_Validate_Notifications(t *testing.T) {
 		{"template with other", func(c *Config) { c.ReconcilePrefixTemplate = "logs/{YYYY}/{MM}/{DD}/" }, ErrConfigInvalid, "only allowed for a declared write-time producer"},
 		{"bad time zone", func(c *Config) { c.ReconcileTemplateTimeZone = "Mars/Olympus" }, ErrConfigInvalid, "time zone"},
 		{"tracked over the format limit", func(c *Config) { c.ReconcileMaxTracked = 65537 }, ErrConfigInvalid, "maxTracked"},
+		{"listing bound zero", func(c *Config) { c.ReconcileMaxListedObjects = 0 }, ErrConfigInvalid, "maxListedObjects"},
+		{"listing bound over the cap", func(c *Config) { c.ReconcileMaxListedObjects = maxListedBound + 1 }, ErrConfigInvalid, "maxListedObjects"},
 		{"zero tolerance", func(c *Config) { c.ReconcileTemplateTolerance = 0 }, ErrConfigInvalid, "templateTolerance"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -184,6 +185,10 @@ func TestConfig_Validate_Notifications(t *testing.T) {
 			c := notifConfig()
 			tc.mut(&c)
 			err := c.Validate(t.Context())
+			if tc.code == nil {
+				is.NoErr(err)
+				return
+			}
 			is.True(errors.Is(err, tc.code))
 			is.True(strings.Contains(err.Error(), tc.want))
 		})

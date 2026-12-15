@@ -110,11 +110,16 @@ func (s *Source) openNotifications(ctx context.Context, rp opencdc.Position) err
 	if err := s.checkRetention(ctx, state, info.Retention, time.Now()); err != nil {
 		return err
 	}
+	rc, err := s.reconcileConfig(ctx)
+	if err != nil {
+		return err
+	}
 	n := iterator.NewNotificationIterator(iterator.NotificationConfig{
 		Bucket: s.config.AWSBucket, Prefix: s.config.Prefix, Queues: queues, Envelope: s.config.NotificationsEnvelope,
 		ObjectsImmutable: s.config.NotificationsObjectsImmutable, MaxTracked: s.config.ReconcileMaxTracked,
 		RetentionAtRisk: info.Retention / 2, VerifyInterval: s.config.NotificationsVerifyInterval,
-		Verify: func(ctx context.Context) error { _, err := verify(ctx); return s.auth.Scrub(ctx, err) },
+		Verify:    func(ctx context.Context) error { _, err := verify(ctx); return s.auth.Scrub(ctx, err) },
+		Reconcile: rc,
 		Snapshot: iterator.SnapshotConfig{
 			Bucket: s.config.AWSBucket, Prefix: s.config.Prefix, Lookback: s.config.LookbackPeriod,
 			MultipartHold: s.config.MultipartHold, MaxTrackedUploads: s.config.MaxTrackedUploads,
@@ -127,6 +132,34 @@ func (s *Source) openNotifications(ctx context.Context, rp opencdc.Position) err
 		s.iterator = iterator.NewReaderIterator(rcfg, s.config.AWSBucket, s.client, n, cursor, sdk.Logger(ctx))
 	}
 	return nil
+}
+
+// reconcileConfig builds the reconciliation settings, nil when
+// reconciliation is off (notifications.reconcile none with
+// notifications.allowUnreconciled, checked by Validate). Without a date
+// template the prefix is listed in full each pass, so Open refuses a prefix
+// larger than reconcile.maxListedObjects.
+func (s *Source) reconcileConfig(ctx context.Context) (*iterator.ReconcileConfig, error) {
+	if s.config.NotificationsReconcile == ReconcileNone {
+		return nil, nil
+	}
+	rc := &iterator.ReconcileConfig{
+		Interval: s.config.ReconcileInterval, Margin: s.config.ReconcileMargin, Settle: s.config.ReconcileSettle,
+		MaxListed: s.config.ReconcileMaxListedObjects, Tolerance: s.config.ReconcileTemplateTolerance,
+		Multipart: s.config.MultipartHold, MaxPending: s.config.MaxPendingUploadAge, AllowMissedUploads: s.config.AllowMissedUploads,
+	}
+	if s.config.ReconcilePrefixTemplate != "" {
+		t, err := notify.ParseTemplate(s.config.ReconcilePrefixTemplate, s.config.ReconcileTemplateTimeZone)
+		if err != nil {
+			return nil, fmt.Errorf("%w: reconcile.prefixTemplate: %w", ErrConfigInvalid, err)
+		}
+		rc.Template = t
+		return rc, nil
+	}
+	if err := iterator.CheckListable(ctx, s.client, s.config.AWSBucket, s.config.Prefix, rc.MaxListed); err != nil {
+		return nil, s.auth.Scrub(ctx, err)
+	}
+	return rc, nil
 }
 
 // checkNotificationVersioning requires a versioned bucket unless the

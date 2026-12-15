@@ -165,9 +165,8 @@ type Config struct {
 
 	// How the source finds new objects. listing (the default) lists the
 	// bucket every pollingPeriod. notifications reads S3 event notifications
-	// from an SQS queue and reconciles against the bucket listing. Not
-	// available yet: notifications is refused with the error code
-	// s3.source.config_invalid.
+	// from an SQS queue and reconciles against the bucket listing (see
+	// "Notification mode").
 	Mode string `json:"mode" default:"listing" validate:"inclusion=listing|notifications"`
 	// The URL of the SQS queue that receives the bucket's event
 	// notifications (notification mode).
@@ -235,6 +234,10 @@ type Config struct {
 	// a pass early; if that does not bring it under, it stops with
 	// s3.reconcile.set_limit. At most 65536.
 	ReconcileMaxTracked int `json:"reconcile.maxTracked" default:"16384"`
+	// The most object versions and delete markers under the prefix that
+	// reconciliation lists in full each pass. Open refuses a larger prefix,
+	// and a pass that finds more stops, with s3.reconcile.unbounded_listing.
+	ReconcileMaxListedObjects int `json:"reconcile.maxListedObjects" default:"100000"`
 }
 
 // Values of mode and its settings.
@@ -345,6 +348,8 @@ func (c *Config) validateReconcile() error {
 		return invalid("reconcile.margin and reconcile.settle must not be negative")
 	case c.ReconcileMaxTracked < 1 || c.ReconcileMaxTracked > position.MaxDeliveredEntries:
 		return invalid("reconcile.maxTracked: %d is outside 1 to %d", c.ReconcileMaxTracked, position.MaxDeliveredEntries)
+	case c.ReconcileMaxListedObjects < 1 || c.ReconcileMaxListedObjects > maxListedBound:
+		return invalid("reconcile.maxListedObjects: %d is outside 1 to %d", c.ReconcileMaxListedObjects, maxListedBound)
 	}
 	return nil
 }
@@ -385,9 +390,9 @@ func checkPrefixTemplate(t string) error {
 	return nil
 }
 
-// notificationsAvailable turns notification mode on once intake and
-// reconciliation are in.
-const notificationsAvailable = false
+// maxListedBound caps reconcile.maxListedObjects: a pass holds the listed
+// versions in memory (about 200 bytes each).
+const maxListedBound = 5_000_000
 
 // ErrConfigInvalid is the stable error code of a source configuration that
 // passes the parameter specification but cannot be used.
@@ -443,13 +448,6 @@ func (c *Config) Validate(ctx context.Context) error {
 	if c.Mode == ModeNotifications {
 		if err := c.validateNotifications(); err != nil {
 			return err
-		}
-		// Notification mode lands in parts (design 1b): the position format
-		// first, then intake, then reconciliation. Until all of it is in,
-		// the mode is refused rather than run with part of its checks.
-		// guard: notifications-not-yet-available tests=TestConfig_Validate_Notifications
-		if !notificationsAvailable {
-			return fmt.Errorf("%w: %s %s is not supported yet", ErrConfigInvalid, ConfigKeyMode, ModeNotifications)
 		}
 	}
 	if err := c.ReaderConfig().Validate(); err != nil {

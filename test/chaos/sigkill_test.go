@@ -79,6 +79,9 @@ type harness struct {
 	prefix   string
 	client   *s3.Client
 	runs     []*conduitProc
+	// extraArgs are appended to `conduit run` (for example the arch-v2
+	// preview flag).
+	extraArgs []string
 
 	cache map[string][]int // object key -> line numbers in it
 }
@@ -190,7 +193,7 @@ func (h *harness) start() *conduitProc {
 	if err != nil {
 		h.t.Fatal(err)
 	}
-	cmd := exec.CommandContext(context.Background(), h.bin, "run",
+	args := []string{"run",
 		"--pipelines.path", filepath.Join(h.dir, "pipelines"),
 		"--connectors.path", filepath.Join(h.dir, "connectors"),
 		"--processors.path", filepath.Join(h.dir, "processors"),
@@ -199,7 +202,8 @@ func (h *harness) start() *conduitProc {
 		"--api.enabled=false",
 		"--log.format", "json",
 		"--pipelines.exit-on-degraded",
-	)
+	}
+	cmd := exec.CommandContext(context.Background(), h.bin, append(args, h.extraArgs...)...)
 	cmd.Dir = h.dir
 	cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + h.dir, "TMPDIR=" + h.dir}
 	cmd.Stdout, cmd.Stderr = logf, logf

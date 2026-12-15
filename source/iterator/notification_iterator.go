@@ -90,7 +90,10 @@ type NotificationConfig struct {
 	VerifyInterval time.Duration
 	// Snapshot configures the initial snapshot.
 	Snapshot SnapshotConfig
-	Now      func() time.Time
+	// Reconcile runs reconciliation passes; nil turns them off
+	// (notifications.reconcile none, an explicit unsafe opt-in).
+	Reconcile *ReconcileConfig
+	Now       func() time.Time
 }
 
 // inflight is one received message whose objects are not all acked yet.
@@ -122,9 +125,13 @@ func (f *inflight) done() bool {
 }
 
 type pendingObject struct {
-	msgID string
-	index int
-	ev    notify.Event
+	origin byte // position.OriginMessage or position.OriginReconcile
+	msgID  string
+	index  int
+	ev     notify.Event
+	// advanceTo, on the last object of a reconciliation pass, is the
+	// pass's target: its record is the first to carry it as W.
+	advanceTo *time.Time
 }
 
 // NotificationIterator delivers the objects S3 event notifications name,
@@ -167,6 +174,7 @@ type NotificationIterator struct {
 	nextQueue  int
 	lastVerify time.Time
 	lastAtRisk time.Time
+	lastPass   time.Time
 	err        error
 
 	mu       sync.Mutex // guards inflight and stopped (Ack and the extender run concurrently)
@@ -252,6 +260,15 @@ func (n *NotificationIterator) HasNext(ctx context.Context) bool {
 	if err := n.periodic(ctx); err != nil {
 		_ = n.fail(err)
 		return true
+	}
+	if n.passDue() {
+		if err := n.pass(ctx); err != nil {
+			_ = n.fail(err)
+			return true
+		}
+		if len(n.pending) > 0 {
+			return true
+		}
 	}
 	if err := n.receive(ctx); err != nil {
 		_ = n.fail(err)
@@ -374,7 +391,13 @@ func (n *NotificationIterator) accept(ctx context.Context, q string, m sqstypes.
 		if _, dup := n.inD[h]; dup {
 			continue // delivered already (a duplicate notification)
 		}
-		objs = append(objs, pendingObject{msgID: id, index: len(objs), ev: ev})
+		if t := n.cfg.Reconcile; t != nil && t.Template != nil && ev.Kind == notify.Created {
+			// The message stays: the source stops before reading it.
+			if err := t.Template.Check(ev.Key, ev.EventTime, t.Tolerance); err != nil {
+				return fmt.Errorf("%w (message id %s, key hash %s)", err, id, logsafe.KeyHash([]byte(ev.Key)))
+			}
+		}
+		objs = append(objs, pendingObject{origin: position.OriginMessage, msgID: id, index: len(objs), ev: ev})
 	}
 	if len(objs) == 0 {
 		// Every object it names was delivered by an earlier record (or is
@@ -499,8 +522,21 @@ func (n *NotificationIterator) read(ctx context.Context, p pendingObject) (Objec
 		return Object{}, fmt.Errorf("%w: the delivered set holds %d object versions, reconcile.maxTracked", ErrSetLimit, len(n.delivered))
 	}
 	n.addDelivered(position.Delivered{Modified: modified.UTC().Truncate(time.Millisecond), Hash: h})
+	if p.advanceTo != nil {
+		// The last record of a pass carries the pass's target as W. Acks
+		// are ordered, so this position is committed only after every
+		// record of the pass is acked; a crash before that restarts from a
+		// position with the old W, and the pass repeats.
+		if err := n.advance(*p.advanceTo); err != nil {
+			return Object{}, err
+		}
+	}
+	var run uint64
+	if p.origin == position.OriginMessage {
+		run = n.run
+	}
 	pos, err := position.NotificationV4{
-		W: n.w, LastReceive: n.lastReceive, Origin: position.OriginMessage, Run: n.run, MessageID: p.msgID,
+		W: n.w, LastReceive: n.lastReceive, Origin: p.origin, Run: run, MessageID: p.msgID,
 		ObjectIndex: uint64(p.index), Delivered: n.delivered, //nolint:gosec // an index, never negative
 	}.ToRecordPosition()
 	if err != nil {
