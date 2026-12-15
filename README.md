@@ -971,7 +971,7 @@ pipelines:
           # separator the data cannot contain, or use json or parquet.
           # Type: string
           # Required: no
-          format.bytearray.separator: "\\n"
+          format.bytearray.separator: "\n"
           # Write Parquet with a typed payload column instead of the payload as
           # one string. The column types come from the record's payload schema
           # (the opencdc.payload.schema.* metadata, resolved in Conduit's schema
