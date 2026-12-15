@@ -237,6 +237,19 @@ const (
 	ModeNotifications = "notifications"
 
 	ConfigKeyMode = "mode"
+
+	EnvelopeDirect      = "direct"
+	EnvelopeSNS         = "sns"
+	EnvelopeEventBridge = "eventbridge"
+
+	ReconcileWatermark = "watermark"
+	ReconcileNone      = "none"
+	RouteCheckSkip     = "skip"
+
+	ProducerCloudTrail  = "cloudtrail"
+	ProducerVPCFlowLogs = "vpc-flow-logs"
+	ProducerLogpush     = "logpush"
+	ProducerOther       = "other"
 )
 
 // ErrProducerUnverified is the stable error code of a reconcile.producer
@@ -260,20 +273,20 @@ func (c *Config) validateNotifications() error {
 		return invalid("notifications.queueURL is required with mode notifications")
 	}
 	switch c.NotificationsEnvelope {
-	case "direct", "sns", "eventbridge":
+	case EnvelopeDirect, EnvelopeSNS, EnvelopeEventBridge:
 	case "":
 		return invalid("notifications.envelope is required with mode notifications (direct, sns or eventbridge); it is never guessed")
 	default:
 		return invalid("notifications.envelope %q is not direct, sns or eventbridge", c.NotificationsEnvelope)
 	}
-	reconcile := c.NotificationsReconcile != "none"
+	reconcile := c.NotificationsReconcile != ReconcileNone
 	// Invariant 3: without reconciliation an object whose notification is
 	// lost is never delivered; that is a named opt-in, never a default.
 	// guard: unreconciled-needs-opt-in tests=TestConfig_Validate_Notifications
 	if !reconcile && !c.NotificationsAllowUnreconciled {
 		return invalid("notifications.reconcile none loses every object whose notification is lost (queue purged, message expired, routing changed); set notifications.allowUnreconciled true to accept that, or keep reconcile watermark")
 	}
-	if c.NotificationsRouteCheck == "skip" && !reconcile {
+	if c.NotificationsRouteCheck == RouteCheckSkip && !reconcile {
 		return invalid("notifications.routeCheck skip requires reconciliation: without the routing check, only reconciliation delivers objects that are not routed to the queue")
 	}
 	if c.NotificationsVerifyInterval <= 0 {
@@ -291,13 +304,13 @@ func (c *Config) validateReconcile() error {
 		return fmt.Errorf("%w: "+format, append([]any{ErrConfigInvalid}, a...)...)
 	}
 	switch c.ReconcileProducer {
-	case "cloudtrail", "vpc-flow-logs", "logpush", "other":
+	case ProducerCloudTrail, ProducerVPCFlowLogs, ProducerLogpush, ProducerOther:
 	case "":
 		return invalid("reconcile.producer is required with reconciliation (cloudtrail, vpc-flow-logs, logpush or other)")
 	default:
 		return invalid("reconcile.producer %q is not cloudtrail, vpc-flow-logs, logpush or other", c.ReconcileProducer)
 	}
-	writeTime := c.ReconcileProducer != "other"
+	writeTime := c.ReconcileProducer != ProducerOther
 	// Invariant 3: a date template is only safe for a producer that dates
 	// keys by write time and whose layout was verified against real objects
 	// (D10); any other producer is refused, never assumed.
