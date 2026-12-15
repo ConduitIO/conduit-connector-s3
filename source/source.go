@@ -47,6 +47,9 @@ type Source struct {
 	iterator Iterator
 	client   *s3.Client
 	auth     config.Auth
+	// notif is the notification-mode iterator, which Ack reaches (nil in
+	// listing mode).
+	notif *iterator.NotificationIterator
 }
 
 func NewSource() sdk.Source {
@@ -109,6 +112,9 @@ func (s *Source) Open(ctx context.Context, rp opencdc.Position) error {
 	err = s.bucketExists(ctx, s.config.AWSBucket)
 	if err != nil {
 		return s.auth.Scrub(ctx, err)
+	}
+	if s.config.Mode == ModeNotifications {
+		return s.openNotifications(ctx, rp)
 	}
 	if err := s.probeListings(ctx); err != nil {
 		return err
@@ -186,7 +192,12 @@ func (s *Source) bucketExists(ctx context.Context, bucketName string) error {
 func (s *Source) Ack(ctx context.Context, position opencdc.Position) error {
 	// A position holds the object key, so only its size and a hash are logged.
 	sdk.Logger(ctx).Debug().Int("position_size", len(position)).Str("position_hash", logsafe.KeyHash(position)).Msg("got ack")
-	return nil // no ack needed
+	if s.notif != nil {
+		// Notification mode deletes a queue message once every record of
+		// every object it names is acked.
+		return s.auth.Scrub(ctx, s.notif.Ack(ctx, position))
+	}
+	return nil // listing mode keeps nothing upstream to acknowledge
 }
 
 // ErrStoreUnsupported is the stable error code of a store whose listing does

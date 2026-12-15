@@ -351,6 +351,38 @@ specification:
       `s3.reconcile.producer_unverified` until each producer's key layout has been verified against real objects;
       `reconcile.prefixTemplate` is allowed only for those.
 
+    What is in place so far (intake; reconciliation comes next):
+
+    - Notifications are read from `notifications.queueURL` in the configured `notifications.envelope`: `direct` (S3 to
+      SQS, or SNS with raw message delivery), `sns` (SNS's envelope) or `eventbridge`. Keys are URL-decoded for S3 and
+      SNS bodies and taken as they are from EventBridge, which does not encode them. Only `ObjectCreated` and
+      `ObjectRemoved` events name objects to deliver; any other event or a body in another envelope stops the source
+      with `s3.notification.unparseable`, and the message is not deleted.
+    - A message is deleted only after every record of every object it names is acknowledged. While its objects are
+      read, its visibility is extended, at most to 12 hours from its first receive (the time already spent counts). A
+      message received again is recognized by its id and not read again. An object that a reader splits into no record
+      counts as handled once read, so a message whose objects are all empty is deleted at once.
+    - An old receipt handle can still delete a message, so the source relies on its ack gate and on one consumer per
+      queue: run one pipeline per queue. Each run of the source writes a random run nonce into its positions and
+      deletes a message only on the acknowledgment of a record it emitted itself, so a late acknowledgment of a record
+      from an earlier run never deletes a message the current run has in flight. A notification for an object outside
+      `aws.bucket` and `prefix` means the queue is shared or misrouted: the source stops with
+      `s3.notification.foreign_object` and keeps the message rather than delete another consumer's notification.
+      Route only this source's bucket and prefix to its queue.
+    - A notified object version that cannot be read stops the source with `s3.notification.object_missing` (or
+      `s3.notification.object_overwritten` in an unversioned bucket declared immutable). It is never skipped.
+    - At `Open`, and every `notifications.verifyInterval`, the queue and routing are checked: a FIFO queue or missing
+      routing for `ObjectCreated` (and `ObjectRemoved`, unless `notifications.objectsImmutable`) under the prefix is
+      `s3.notification.unrouted`; a check that is denied is `s3.notification.route_unverifiable`; a redrive policy whose
+      dead-letter queue is not `notifications.redriveQueueURL` is `s3.notification.queue_redrive`. A pipeline stopped
+      longer than the queue keeps messages logs `s3.notification.retention_exceeded` (with reconciliation) or stops
+      with it (without). The oldest message received above half the retention period logs
+      `s3.notification.retention_at_risk`; that age is a lower bound on the queue's oldest message.
+    - `notifications.start: now` skips the objects already in the bucket (a named opt-in); the default runs the
+      snapshot first.
+    - Notification mode needs static keys (`aws.accessKeyId`, `aws.secretAccessKey`); with ambient credentials `Open`
+      refuses with `s3.notification.ambient_unsupported`.
+
     Positions of notification mode have a new format (v4). Listing mode refuses one with
     `s3.source.mode_switch_unsupported`; a connector older than this one refuses it with `s3.source.position_invalid`.
     Switching a listing pipeline to notification mode will start from its change capture position (the watermark at
@@ -811,6 +843,18 @@ specification:
         validations:
           - type: inclusion
             value: verify,skip
+      - name: notifications.start
+        description: |-
+          Where a new pipeline starts (notification mode). snapshot (the
+          default) delivers the objects already in the bucket first, then the
+          notified ones. now skips the existing objects and delivers only what is
+          notified from now on (a named opt-in, approved by DeVaris on
+          2026-12-15).
+        type: string
+        default: snapshot
+        validations:
+          - type: inclusion
+            value: snapshot,now
       - name: notifications.verifyInterval
         description: |-
           How often the queue's redrive policy, retention and the bucket's

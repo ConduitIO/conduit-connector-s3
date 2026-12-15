@@ -57,6 +57,12 @@ var ErrMetadataConflict = errors.New("s3.reader.metadata_conflict")
 // records than the position says were delivered).
 var ErrCursorOutOfRange = errors.New("s3.reader.cursor_out_of_range")
 
+// emptyObjectSink is an objectSource that must learn of an object split
+// into no record (NotificationIterator).
+type emptyObjectSink interface {
+	EmptyObject(ctx context.Context, o Object)
+}
+
 // objectSource is what ReaderIterator reads objects from (CombinedIterator).
 type objectSource interface {
 	HasNext(ctx context.Context) bool
@@ -198,6 +204,12 @@ func (r *ReaderIterator) Next(ctx context.Context) (opencdc.Record, error) {
 		if r.cur.total == 0 {
 			r.log.Debug().Str("key_hash", logsafe.KeyHash([]byte(o.Key))).Str("version_id", o.VersionID).
 				Msg("object holds no records")
+			// Notification mode deletes a message only when every object it
+			// names is handled; an object with no record has no ack to wait
+			// for, so the inner iterator is told.
+			if s, ok := r.inner.(emptyObjectSink); ok {
+				s.EmptyObject(ctx, o)
+			}
 		}
 	}
 }

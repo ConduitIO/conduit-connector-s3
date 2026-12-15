@@ -1,0 +1,12 @@
+{
+  "Type" : "Notification",
+  "MessageId" : "d8522d4c-aa4b-5542-90ce-4ed643519128",
+  "TopicArn" : "arn:aws:sns:us-west-1:123456789012:conduit-s3notif-6u1u99-topic",
+  "Subject" : "Amazon S3 Notification",
+  "Message" : "{\"Service\":\"Amazon S3\",\"Event\":\"s3:TestEvent\",\"Time\":\"2026-12-15T07:06:02.311Z\",\"Bucket\":\"conduit-s3notif-6u1u99-data\",\"RequestId\":\"7JYD5AS3D2EYXRXX\",\"HostId\":\"V4Z1gU647bn+nyMncBnqCmAwLXrN+vEESQ6swPsJFqi9P3/7+cZ33H6T9Ot1Zf3NX7EDSjM8LwVtiEg3+29Ea58+6JKClKa9\"}",
+  "Timestamp" : "2026-12-15T07:06:02.338Z",
+  "SignatureVersion" : "1",
+  "Signature" : "q8Bok4ojsyusYbrxWjgF10S1oUSs++sxWJGJ3WqQUGBtnUGtfdoqpYiZSqBHDXyZBOloCGOr6FsS7+AXPsVqGGqlQ2j8pUkwz1nmFdNRgcDzB84VBlzgtzCoGRQY5ByFY98u3sFb5bFsJ/Z77QfZVi+FEgy+KBaHUNUc929Uo7BrfiC6JfPrjOXq/V0UId7mGahL8LqJxYpDAcSZHfXu/KpVnM3ggM/ugXjW3Gr+sQGkw0unyriycgPgUf4D++Q96rBgewVadcCrw1jdazzCuGI8kiYwIP6OrUnsqa6GjhGXqML3ed9WaFKROeYIpv2Ux4yDPN4+K1ZvM8mAOKMEGg==",
+  "SigningCertURL" : "https://sns.us-west-1.amazonaws.com/SimpleNotificationService-1e59c4574facfe41babdb2d652f8ebef.pem",
+  "UnsubscribeURL" : "https://sns.us-west-1.amazonaws.com/?Action=Unsubscribe&SubscriptionArn=arn:aws:sns:us-west-1:123456789012:conduit-s3notif-6u1u99-topic:8ac0e170-b671-416a-97b3-5187012003d4"
+}

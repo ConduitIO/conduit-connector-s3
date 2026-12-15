@@ -1,0 +1,15 @@
+{
+  "QueueArn": "arn:aws:sqs:us-west-1:123456789012:conduit-s3notif-6u1u99-vis",
+  "ApproximateNumberOfMessages": "0",
+  "ApproximateNumberOfMessagesNotVisible": "1",
+  "ApproximateNumberOfMessagesDelayed": "0",
+  "CreatedTimestamp": "1797318496",
+  "LastModifiedTimestamp": "1797318556",
+  "VisibilityTimeout": "30",
+  "MaximumMessageSize": "1048576",
+  "MessageRetentionPeriod": "3600",
+  "DelaySeconds": "0",
+  "RedrivePolicy": "{\"deadLetterTargetArn\":\"arn:aws:sqs:us-west-1:123456789012:conduit-s3notif-6u1u99-dlq\",\"maxReceiveCount\":5}",
+  "ReceiveMessageWaitTimeSeconds": "0",
+  "SqsManagedSseEnabled": "true"
+}

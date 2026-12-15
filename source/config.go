@@ -183,6 +183,12 @@ type Config struct {
 	// How often the queue's redrive policy, retention and the bucket's
 	// routing are checked again (notification mode).
 	NotificationsVerifyInterval time.Duration `json:"notifications.verifyInterval" default:"10m"`
+	// Where a new pipeline starts (notification mode). snapshot (the
+	// default) delivers the objects already in the bucket first, then the
+	// notified ones. now skips the existing objects and delivers only what is
+	// notified from now on (a named opt-in, approved by DeVaris on
+	// 2026-12-15).
+	NotificationsStart string `json:"notifications.start" default:"snapshot" validate:"inclusion=snapshot|now"`
 	// verify (the default) checks that the bucket routes its notifications
 	// to the queue. skip is the named way past a routing check that cannot
 	// run (for example a bucket in another account); it requires
