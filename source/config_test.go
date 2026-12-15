@@ -129,3 +129,86 @@ func TestConfig_Validate_Reader(t *testing.T) {
 	c.ReaderCompression, c.ReaderParquetMaxRowGroupBytes = "none", -1
 	is.True(errors.Is(c.Validate(t.Context()), ErrConfigInvalid))
 }
+
+func notifConfig() Config {
+	c := Config{LookbackPeriod: 5 * time.Minute, MaxEarlyObjects: 2048, MaxTrackedUploads: 256, MaxSettledBytesPerPoll: 1 << 26, MaxPendingUploadAge: 24 * time.Hour}
+	c.AWSAccessKeyID, c.AWSSecretAccessKey = "id", "secret"
+	c.Mode = ModeNotifications
+	c.NotificationsQueueURL = "https://sqs.us-east-1.amazonaws.com/123456789012/q"
+	c.NotificationsEnvelope = "direct"
+	c.NotificationsVerifyInterval = 10 * time.Minute
+	c.NotificationsRouteCheck = "verify"
+	c.NotificationsReconcile = "watermark"
+	c.ReconcileProducer = "other"
+	c.ReconcileTemplateTimeZone = "UTC"
+	c.ReconcileTemplateTolerance = 24 * time.Hour
+	c.ReconcileInterval = 10 * time.Minute
+	c.ReconcileMargin = 5 * time.Minute
+	c.ReconcileSettle = 5 * time.Minute
+	c.ReconcileMaxTracked = 16384
+	return c
+}
+
+// Notification mode is refused until intake and reconciliation are in, but
+// its settings are checked first, so the refusals that guard against loss
+// keep their own codes.
+func TestConfig_Validate_Notifications(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mut  func(*Config)
+		code error
+		want string
+	}{
+		{"a complete configuration is refused as not available yet", func(*Config) {}, ErrConfigInvalid, "not supported yet"},
+		{"no queue", func(c *Config) { c.NotificationsQueueURL = "" }, ErrConfigInvalid, "queueURL"},
+		{"envelope never guessed", func(c *Config) { c.NotificationsEnvelope = "" }, ErrConfigInvalid, "never guessed"},
+		{"unknown envelope", func(c *Config) { c.NotificationsEnvelope = "kinesis" }, ErrConfigInvalid, "envelope"},
+		{"reconcile off without the opt-in", func(c *Config) { c.NotificationsReconcile = "none" }, ErrConfigInvalid, "allowUnreconciled"},
+		{"reconcile off with the opt-in", func(c *Config) {
+			c.NotificationsReconcile, c.NotificationsAllowUnreconciled = "none", true
+		}, ErrConfigInvalid, "not supported yet"},
+		{"route check skipped without reconciliation", func(c *Config) {
+			c.NotificationsReconcile, c.NotificationsAllowUnreconciled, c.NotificationsRouteCheck = "none", true, "skip"
+		}, ErrConfigInvalid, "routeCheck skip requires reconciliation"},
+		{"no producer", func(c *Config) { c.ReconcileProducer = "" }, ErrConfigInvalid, "reconcile.producer is required"},
+		{"cloudtrail unverified", func(c *Config) { c.ReconcileProducer = "cloudtrail" }, ErrProducerUnverified, "not been verified"},
+		{"vpc flow logs unverified", func(c *Config) { c.ReconcileProducer = "vpc-flow-logs" }, ErrProducerUnverified, "not been verified"},
+		{"logpush unverified", func(c *Config) { c.ReconcileProducer = "logpush" }, ErrProducerUnverified, "not been verified"},
+		{"template with other", func(c *Config) { c.ReconcilePrefixTemplate = "logs/{YYYY}/{MM}/{DD}/" }, ErrConfigInvalid, "only allowed for a declared write-time producer"},
+		{"bad time zone", func(c *Config) { c.ReconcileTemplateTimeZone = "Mars/Olympus" }, ErrConfigInvalid, "time zone"},
+		{"tracked over the format limit", func(c *Config) { c.ReconcileMaxTracked = 65537 }, ErrConfigInvalid, "maxTracked"},
+		{"zero tolerance", func(c *Config) { c.ReconcileTemplateTolerance = 0 }, ErrConfigInvalid, "templateTolerance"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			is := is.New(t)
+			c := notifConfig()
+			tc.mut(&c)
+			err := c.Validate(t.Context())
+			is.True(errors.Is(err, tc.code))
+			is.True(strings.Contains(err.Error(), tc.want))
+		})
+	}
+	t.Run("listing mode ignores the notification settings", func(t *testing.T) {
+		is := is.New(t)
+		c := notifConfig()
+		c.Mode, c.NotificationsReconcile = ModeListing, "none"
+		is.NoErr(c.Validate(t.Context()))
+	})
+}
+
+func TestCheckPrefixTemplate(t *testing.T) {
+	is := is.New(t)
+	for tmpl, ok := range map[string]bool{
+		"AWSLogs/123/CloudTrail/us-east-1/{YYYY}/{MM}/{DD}/": true,
+		"x/{YYYY}/{MM}/{DD}/{HH}/":                           true,
+		"x/{YYYY}-{MM}-{DD}":                                 true,
+		"x/{MM}/{YYYY}/{DD}/":                                false,
+		"x/{YYYY}/{MM}/":                                     false,
+		"x/{YYYY}/{MM}/{DD}/{mm}/":                           false,
+		"x/{YYYY}/{MM}/{DD":                                  false,
+		"x/YYYY}/{MM}/{DD}":                                  false,
+		"x/{YYYY}/{YYYY}/{MM}/{DD}":                          false,
+	} {
+		is.Equal(checkPrefixTemplate(tmpl) == nil, ok)
+	}
+}

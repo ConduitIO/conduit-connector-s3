@@ -94,6 +94,15 @@ func NewCombinedIterator(ctx context.Context, cfg CombinedConfig, client *s3.Cli
 	if parsed.Cursor != nil {
 		return nil, fmt.Errorf("%w: the position is inside an object and needs the reader to resume", position.ErrInvalid)
 	}
+	// Invariant 2: a notification-mode position says nothing listing mode
+	// can resume from exactly (its watermark is not a settled cut, and the
+	// objects notifications delivered since are not in E), so listing mode
+	// refuses it instead of guessing.
+	// guard: listing-refuses-notification-position tests=TestCombined_RefusesNotificationPosition
+	if parsed.Notification != nil {
+		return nil, fmt.Errorf("%w: the saved position was written in notification mode; set mode back to notifications, or reset the pipeline's position (objects are delivered again)",
+			position.ErrModeSwitchUnsupported)
+	}
 	switch {
 	case parsed.V2 != nil && parsed.V2.Snapshot != nil:
 		c.snapshotIterator = NewSnapshotIterator(c.snapshotConfig(), client, parsed.V2.Snapshot, c.log)

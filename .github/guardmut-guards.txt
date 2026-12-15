@@ -7,9 +7,13 @@ conditional-write-probe
 cursor-inside-object
 cursor-needs-reader
 last-record-carries-object-position
+listing-refuses-notification-position
+mode-switch-holds-tracked-uploads
 multipart-hold-off-refused
+notifications-not-yet-available
 parquet-column-length
 parquet-row-group-checked
+producer-must-be-verified
 reader-decodes-whole-object-first
 reader-metadata-no-overwrite
 resume-object-gone-stops
@@ -42,5 +46,6 @@ typed-parquet-timestamp-unit
 typed-parquet-union-one-type
 typed-parquet-union-only-null
 typed-parquet-value-check
+unreconciled-needs-opt-in
 unversioned-bucket-refused
 versioning-recheck

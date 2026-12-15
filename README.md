@@ -363,6 +363,26 @@ Rollback: a position inside an object has a new format (v3). An older connector 
 `s3.source.position_invalid` instead of skipping the rest of the object; positions of an object's last record, and
 every position of the default reader, keep the format older connectors read.
 
+### Notification mode (not available yet)
+
+`mode: notifications` will read S3 event notifications from SQS and reconcile them against the bucket listing from a
+committed watermark (design: ConduitIO/conduit `docs/design-documents/20261214-security-data-connectors.md`, section
+1b). It lands in parts, and until all of them are in, `mode: notifications` is refused with
+`s3.source.config_invalid`. Its settings (`notifications.*`, `reconcile.*`) are already checked:
+
+- `notifications.reconcile: none` needs `notifications.allowUnreconciled: true`, because an object whose
+  notification is lost is then never delivered;
+- `notifications.routeCheck: skip` needs reconciliation;
+- `reconcile.producer` `cloudtrail`, `vpc-flow-logs` and `logpush` are refused with
+  `s3.reconcile.producer_unverified` until each producer's key layout has been verified against real objects;
+  `reconcile.prefixTemplate` is allowed only for those.
+
+Positions of notification mode have a new format (v4). Listing mode refuses one with
+`s3.source.mode_switch_unsupported`; a connector older than this one refuses it with `s3.source.position_invalid`.
+Switching a listing pipeline to notification mode will start from its change capture position (the watermark at
+its settled cut, held below every tracked multipart upload); a listing snapshot in progress is refused with
+`s3.notification.mode_switch_mid_snapshot`, and a v0.9.x position with `s3.source.mode_switch_unsupported`.
+
 ### Record Keys
 
 The S3 object key uniquely identifies the objects in an Amazon S3 bucket, which
@@ -791,6 +811,63 @@ pipelines:
           # Type: duration
           # Required: no
           lookbackPeriod: "5m"
+          # How the source finds new objects. listing (the default) lists the
+          # bucket every pollingPeriod. notifications reads S3 event
+          # notifications from an SQS queue and reconciles against the bucket
+          # listing. Not available yet: notifications is refused with the error
+          # code s3.source.config_invalid.
+          # Type: string
+          # Required: no
+          mode: "listing"
+          # UNSAFE, can lose data. Required with notifications.reconcile none:
+          # an object whose notification is lost (queue purged, message expired,
+          # routing changed) is then never delivered.
+          # Type: bool
+          # Required: no
+          notifications.allowUnreconciled: "false"
+          # How notifications reach the queue: direct (S3 to SQS), sns (S3 to
+          # SNS to SQS) or eventbridge (S3 to EventBridge to SQS). Configured,
+          # never guessed (notification mode).
+          # Type: string
+          # Required: no
+          notifications.envelope: ""
+          # The objects are never overwritten (log buckets usually are not).
+          # Lets notification mode read an unversioned bucket, where an
+          # overwrite between a notification and the read would deliver the new
+          # bytes.
+          # Type: bool
+          # Required: no
+          notifications.objectsImmutable: "false"
+          # The URL of the SQS queue that receives the bucket's event
+          # notifications (notification mode).
+          # Type: string
+          # Required: no
+          notifications.queueURL: ""
+          # watermark (the default) reconciles notifications against the bucket
+          # listing from a committed watermark, which delivers objects whose
+          # notifications were lost. none turns reconciliation off and needs
+          # notifications.allowUnreconciled.
+          # Type: string
+          # Required: no
+          notifications.reconcile: "watermark"
+          # The URL of the queue's redrive dead-letter queue, read as a second
+          # input. A queue with a redrive policy is refused unless this is set
+          # (notification mode).
+          # Type: string
+          # Required: no
+          notifications.redriveQueueURL: ""
+          # verify (the default) checks that the bucket routes its notifications
+          # to the queue. skip is the named way past a routing check that cannot
+          # run (for example a bucket in another account); it requires
+          # reconciliation (notification mode).
+          # Type: string
+          # Required: no
+          notifications.routeCheck: "verify"
+          # How often the queue's redrive policy, retention and the bucket's
+          # routing are checked again (notification mode).
+          # Type: duration
+          # Required: no
+          notifications.verifyInterval: "10m"
           # polling period for the CDC mode, formatted as a time.Duration
           # string.
           # Type: duration
@@ -836,6 +913,50 @@ pipelines:
           # Type: int
           # Required: no
           reader.parquet.maxRowGroupBytes: "268435456"
+          # How often a reconciliation pass runs.
+          # Type: duration
+          # Required: no
+          reconcile.interval: "10m"
+          # How far below the watermark a pass lists (late-visible objects).
+          # Type: duration
+          # Required: no
+          reconcile.margin: "5m"
+          # The largest delivered set kept in every position (about 20 bytes per
+          # object version delivered since the watermark). Over it the source
+          # runs a pass early; if that does not bring it under, it stops with
+          # s3.reconcile.set_limit. At most 65536.
+          # Type: int
+          # Required: no
+          reconcile.maxTracked: "16384"
+          # The date layout of the keys, for example
+          # AWSLogs/<account>/CloudTrail/<region>/{YYYY}/{MM}/{DD}/. Tokens:
+          # {YYYY}, {MM}, {DD}, optionally {HH}.
+          # Type: string
+          # Required: no
+          reconcile.prefixTemplate: ""
+          # What writes the objects: cloudtrail, vpc-flow-logs or logpush
+          # (producers whose keys are dated by write time), or other. Only a
+          # declared write-time producer may use reconcile.prefixTemplate; with
+          # other the prefix is listed in full. A producer whose key layout has
+          # not been verified yet is refused with
+          # s3.reconcile.producer_unverified.
+          # Type: string
+          # Required: no
+          reconcile.producer: ""
+          # How old an object must be before a pass considers it settled.
+          # Type: duration
+          # Required: no
+          reconcile.settle: "5m"
+          # The time zone of the dates in reconcile.prefixTemplate.
+          # Type: string
+          # Required: no
+          reconcile.templateTimeZone: "UTC"
+          # How far a notified key's template date may be from the
+          # notification's event time, earlier or later, before the source stops
+          # with s3.reconcile.template_mismatch.
+          # Type: duration
+          # Required: no
+          reconcile.templateTolerance: "24h"
           # Maximum delay before an incomplete batch is read from the source. 0
           # returns what is already queued without waiting.
           # Type: duration

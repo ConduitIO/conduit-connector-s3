@@ -1,0 +1,15 @@
+# 2026/12/14 22:45:14.258201 [TestNotification_OlderParsersRefuse] [rapid] draw snapshot phase: true
+# 2026/12/14 22:45:14.258204 [TestNotification_OlderParsersRefuse] [rapid] draw cut: 1
+# 2026/12/14 22:45:14.258205 [TestNotification_OlderParsersRefuse] [rapid] draw last key: ""
+# 2026/12/14 22:45:14.258205 [TestNotification_OlderParsersRefuse] [rapid] draw tracked: 0
+# 2026/12/14 22:45:14.258207 [TestNotification_OlderParsersRefuse] a cursor must embed v4: s3.source.position_invalid: time 0001-01-01 00:00:00 +0000 UTC out of range
+# 
+v0.4.8#2074620949057335039
+0x1
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0

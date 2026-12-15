@@ -505,3 +505,27 @@ func TestReader_MetadataConflictStops(t *testing.T) {
 	is.Equal(len(got), 0)
 	is.True(errors.Is(err, ErrMetadataConflict))
 }
+
+// Listing mode never resumes from a notification-mode position, alone or as
+// the object position of a reader cursor: its watermark is not a settled cut.
+func TestCombined_RefusesNotificationPosition(t *testing.T) {
+	is := is.New(t)
+	st := snapWith(map[string]string{"a": lines("a", 1)})
+	cfg := CombinedConfig{Bucket: "b", PollingPeriod: time.Hour, Lookback: 5 * time.Minute, MultipartHold: true, MaxTrackedUploads: 8, MaxPendingUploadAge: 24 * time.Hour}
+	for _, n := range []position.NotificationV4{
+		{W: tNow, Origin: position.OriginReconcile},
+		{Snapshot: &position.SnapshotV2{Cut: tNow, LastKey: "a"}},
+	} {
+		p, err := n.ToRecordPosition()
+		is.NoErr(err)
+		_, err = NewCombinedIterator(context.Background(), cfg, st.client(), p)
+		is.True(errors.Is(err, position.ErrModeSwitchUnsupported))
+
+		cur, err := position.ObjectCursor{Key: "a", Modified: tNow, Op: position.OpCreate, Reader: "jsonl+none", Object: p}.ToRecordPosition()
+		is.NoErr(err)
+		_, inner, err := SplitPosition(cur)
+		is.NoErr(err)
+		_, err = NewCombinedIterator(context.Background(), cfg, st.client(), inner)
+		is.True(errors.Is(err, position.ErrModeSwitchUnsupported))
+	}
+}
