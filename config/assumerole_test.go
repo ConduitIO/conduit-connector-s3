@@ -70,12 +70,15 @@ func TestCheckAssumeRole(t *testing.T) {
 // fakeSTS answers AssumeRole like STS (query protocol) and S3 requests with
 // an empty 200, recording what it saw.
 type fakeSTS struct {
-	mu      sync.Mutex
-	refuse  bool
-	expires time.Duration
-	calls   int
-	form    url.Values
-	s3Auth  []string
+	mu     sync.Mutex
+	refuse bool
+	// refuseFrom refuses the AssumeRole calls from this one on (1-based);
+	// 0 never.
+	refuseFrom int
+	expires    time.Duration
+	calls      int
+	form       url.Values
+	s3Auth     []string
 }
 
 func (f *fakeSTS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -92,7 +95,7 @@ func (f *fakeSTS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.calls++
 	f.form = form
 	w.Header().Set("Content-Type", "text/xml")
-	if f.refuse {
+	if f.refuse || (f.refuseFrom > 0 && f.calls >= f.refuseFrom) {
 		w.WriteHeader(http.StatusForbidden)
 		_, _ = io.WriteString(w, `<ErrorResponse><Error><Type>Sender</Type><Code>AccessDenied</Code><Message>not authorized to perform sts:AssumeRole</Message></Error><RequestId>r</RequestId></ErrorResponse>`)
 		return
@@ -164,6 +167,22 @@ func TestNewS3Client_AssumeRole(t *testing.T) {
 		is.NoErr(err)
 		is.Equal(f.calls, 2)
 		is.True(strings.Contains(f.s3Auth[0], "Credential=ASIAROLE2/"))
+	})
+
+	t.Run("refresh refused mid-run carries the code", func(t *testing.T) {
+		is := is.New(t)
+		// Inside the refresh window, so the first S3 call assumes again;
+		// STS refuses that second assume (role deleted after Open).
+		f := &fakeSTS{expires: assumeRoleRefreshWindow - time.Minute, refuseFrom: 2}
+		srv := httptest.NewServer(f)
+		defer srv.Close()
+		client, _, err := NewS3Client(ctx, assumeParams(srv.URL), PurposeOpen)
+		is.NoErr(err)
+		_, err = client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{Bucket: strPtr("b")})
+		is.True(err != nil)
+		is.True(errors.Is(err, ErrAssumeRoleFailed))
+		is.Equal(f.calls, 2)
+		is.Equal(len(f.s3Auth), 0) // nothing reached S3 unsigned or with stale keys
 	})
 
 	t.Run("notification clients use the role", func(t *testing.T) {

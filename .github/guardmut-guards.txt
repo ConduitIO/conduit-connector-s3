@@ -5,6 +5,7 @@
 # Sorted; one name per line.
 ack-from-own-run-only
 assume-role-needs-static-keys
+assume-role-refresh-coded
 assume-role-verified-at-open
 conditional-write-probe
 cursor-inside-object

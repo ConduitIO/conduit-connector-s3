@@ -93,10 +93,28 @@ func assumeRole(cfg aws.Config, p ClientParams) aws.Config {
 			o.ExternalID = aws.String(p.ExternalID)
 		}
 	})
-	cfg.Credentials = aws.NewCredentialsCache(provider, func(o *aws.CredentialsCacheOptions) {
+	cfg.Credentials = aws.NewCredentialsCache(codedProvider{provider}, func(o *aws.CredentialsCacheOptions) {
 		o.ExpiryWindow = assumeRoleRefreshWindow
 	})
 	return cfg
+}
+
+// codedProvider gives every AssumeRole failure the stable code
+// ErrAssumeRoleFailed, at Open and on each refresh mid-run. A refresh error
+// surfaces inside the S3 (or SQS) operation error that needed the
+// credentials; errors.Is finds the code through that chain.
+type codedProvider struct {
+	aws.CredentialsProvider
+}
+
+func (p codedProvider) Retrieve(ctx context.Context) (aws.Credentials, error) {
+	creds, err := p.CredentialsProvider.Retrieve(ctx)
+	// guard: assume-role-refresh-coded tests=TestNewS3Client_AssumeRole
+	if err != nil {
+		err = fmt.Errorf("%w: %s could not be assumed with the configured base keys (role deleted, trust policy changed, or wrong %s): %w",
+			ErrAssumeRoleFailed, ConfigKeyAWSAssumeRoleARN, ConfigKeyAWSAssumeRoleExternalID, err)
+	}
+	return creds, err
 }
 
 // verifyAssumeRole assumes the role once at Open, so a refused role stops the
@@ -106,8 +124,7 @@ func verifyAssumeRole(ctx context.Context, cfg aws.Config) error {
 	// discovered on the first write.
 	// guard: assume-role-verified-at-open tests=TestNewS3Client_AssumeRole
 	if _, err := cfg.Credentials.Retrieve(ctx); err != nil {
-		return fmt.Errorf("%w: %s could not be assumed with the configured base keys (role deleted, trust policy changed, or wrong %s): %w",
-			ErrAssumeRoleFailed, ConfigKeyAWSAssumeRoleARN, ConfigKeyAWSAssumeRoleExternalID, err)
+		return err // carries ErrAssumeRoleFailed (codedProvider)
 	}
 	return nil
 }
