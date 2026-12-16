@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand"
 	"testing"
 
 	"github.com/conduitio/conduit-commons/opencdc"
@@ -138,4 +139,40 @@ func TestSecurityLake_ConfigValidation(t *testing.T) {
 			t.Errorf("%s: accepted", name)
 		}
 	}
+}
+
+// A record too large for an object is refused with its code at its own
+// index: the records before it are written and acked, it and the ones after
+// it are nacked (the SDK's prefix contract), and no object holds it.
+func TestSecurityLake_RecordTooLargeRefusedAtItsIndex(t *testing.T) {
+	is := is.New(t)
+	w := &fakeWriter{}
+	d := lakeDest(t, w)
+	small := lakeRec(0, 15, lakeAccount, 0)
+	big := lakeRec(1, 15, lakeAccount, 0)
+	var ev map[string]any
+	is.NoErr(json.Unmarshal(big.Payload.After.Bytes(), &ev))
+	// random text, so compression cannot bring it under the bound
+	rng := rand.New(rand.NewSource(1))
+	msg := make([]byte, 4<<20)
+	for i := range msg {
+		msg[i] = byte('a' + rng.Intn(26))
+	}
+	ev["message"] = string(msg)
+	b, _ := json.Marshal(ev)
+	big.Payload.After = opencdc.RawData(b)
+	l, err := securitylake.New(securitylake.Config{Sources: map[int]securitylake.Source{3002: {Name: "okta-auth", Version: "1.0"}},
+		AccountID: lakeAccount, Region: "us-west-1", MaxObjectBytes: 2 << 20})
+	is.NoErr(err)
+	d.lake = l
+	rs := []opencdc.Record{small, lakeRec(2, 14, lakeAccount, 0), big, lakeRec(3, 15, lakeAccount, 0)}
+	n, err := d.Write(context.Background(), rs)
+	is.Equal(n, 2)
+	var le *securitylake.Error
+	is.True(errors.As(err, &le))
+	is.Equal(le.Code, securitylake.CodeRecordTooLarge)
+	var re *format.RecordError
+	is.True(errors.As(err, &re))
+	is.Equal(re.Index, 2)
+	is.Equal(len(w.written), 2) // the two groups before it, nothing of the big record
 }

@@ -43,6 +43,7 @@ const (
 	CodeTimeMissing        = "securitylake.time_missing"
 	CodeVersionUnsupported = "securitylake.ocsf_version_unsupported"
 	CodeAccountMismatch    = "securitylake.account_mismatch"
+	CodeRecordTooLarge     = "securitylake.record_too_large"
 )
 
 // OCSFVersion is the only OCSF version the layout writes: Security Lake takes
@@ -64,6 +65,9 @@ const MaxObjectBytes = 64 << 20
 type Error struct {
 	Code string
 	Rule string
+	// Row is the index, in the rows given to Encode, of the record a
+	// CodeRecordTooLarge refusal is about.
+	Row int
 }
 
 func (e *Error) Error() string { return e.Code + ": " + e.Rule }
@@ -84,6 +88,8 @@ type Config struct {
 	Sources   map[int]Source
 	AccountID string
 	Region    string
+	// MaxObjectBytes overrides MaxObjectBytes (tests); 0 is the default.
+	MaxObjectBytes int
 }
 
 var (
@@ -251,7 +257,8 @@ func (l *Layout) account(ev map[string]any) (string, error) {
 	cloud, _ := ev["cloud"].(map[string]any)
 	acc, _ := cloud["account"].(map[string]any)
 	uid, present := acc["uid"]
-	if !present || uid == nil {
+	if !present || uid == nil || uid == "" {
+		// No account: data from outside an AWS account (design 2b).
 		return AccountExternal, nil
 	}
 	s, ok := uid.(string)
@@ -307,16 +314,22 @@ func (l *Layout) class(uid int) (*classCols, error) {
 
 // Encode writes the rows of one class as Parquet, split into objects of at
 // most MaxObjectBytes. Data pages are the library's default 1 MiB
-// (Security Lake's page bound).
+// (Security Lake's page bound). A row that alone encodes to more than the
+// bound is a *Error with CodeRecordTooLarge and its index in rows: it is
+// refused like any other record, never written as a larger object.
 func (l *Layout) Encode(class int, rows []map[string]any, codec typedparquet.Codec) ([][]byte, error) {
 	cc, err := l.class(class)
 	if err != nil {
 		return nil, err
 	}
-	return encodeSplit(cc, rows, codec, MaxObjectBytes)
+	limit := l.cfg.MaxObjectBytes
+	if limit <= 0 {
+		limit = MaxObjectBytes
+	}
+	return encodeSplit(cc, rows, codec, limit, 0)
 }
 
-func encodeSplit(cc *classCols, rows []map[string]any, codec typedparquet.Codec, limit int) ([][]byte, error) {
+func encodeSplit(cc *classCols, rows []map[string]any, codec typedparquet.Codec, limit, offset int) ([][]byte, error) {
 	b := array.NewRecordBuilder(memory.DefaultAllocator, cc.arrow)
 	defer b.Release()
 	for _, row := range rows {
@@ -330,22 +343,26 @@ func encodeSplit(cc *classCols, rows []map[string]any, codec typedparquet.Codec,
 	if err != nil {
 		return nil, err
 	}
-	if len(data) <= limit || len(rows) == 1 {
-		if len(data) > limit {
-			return nil, fmt.Errorf("one record encodes to %d bytes, more than the %d-byte object bound", len(data), limit)
+	if len(data) > limit && len(rows) > 1 {
+		half := len(rows) / 2
+		a, err := encodeSplit(cc, rows[:half], codec, limit, offset)
+		if err != nil {
+			return nil, err
 		}
-		return [][]byte{data}, nil
+		z, err := encodeSplit(cc, rows[half:], codec, limit, offset+half)
+		if err != nil {
+			return nil, err
+		}
+		return append(a, z...), nil
 	}
-	half := len(rows) / 2
-	a, err := encodeSplit(cc, rows[:half], codec, limit)
-	if err != nil {
-		return nil, err
+	// Invariant 6: an object is never larger than the bound; a record that
+	// cannot fit alone is refused with its code and index.
+	// guard: securitylake-record-too-large tests=TestEncodeSplit
+	if len(data) > limit {
+		return nil, &Error{Code: CodeRecordTooLarge, Row: offset,
+			Rule: fmt.Sprintf("the record alone encodes to %d bytes, more than the %d-byte object bound", len(data), limit)}
 	}
-	z, err := encodeSplit(cc, rows[half:], codec, limit)
-	if err != nil {
-		return nil, err
-	}
-	return append(a, z...), nil
+	return [][]byte{data}, nil
 }
 
 // event returns the record's payload as a JSON object with exact numbers.

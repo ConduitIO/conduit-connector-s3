@@ -672,7 +672,8 @@ specification:
       four levels are written as their JSON encoding (a map of JSON strings for `unmapped`), so nothing is lost.
     - **Refusals.** Security Lake accepts any class and OCSF version under a source and merges them into the source's
       table, so the connector refuses what does not belong. Each refusal fails that record (nack, so the DLQ policy
-      applies); the records before it are written and acknowledged.
+      applies); the records before it are written and acknowledged. As with every SDK destination, the records after
+      a refused one in the same batch are nacked with it, valid or not, and delivered again after a restart.
 
       | Code | Meaning and fix |
       | --- | --- |
@@ -682,15 +683,20 @@ specification:
       | `securitylake.time_missing` | `time` is missing or not epoch milliseconds. Ingest time is never used. |
       | `securitylake.account_mismatch` | `cloud.account.uid` differs from `securityLake.accountId`. Route the record to that account's destination. A record without an account goes to `accountId=external`. |
       | `securitylake.schema_mismatch` | A value does not fit its column (the message names the column and the rule), an attribute is not in the class, or a string is not valid UTF-8. Fix the mapping. |
+      | `securitylake.record_too_large` | The record alone encodes to more than the 64 MiB object bound. Trim it (for example a large `raw_data`) before the destination. |
 
-    - **Window and object size.** On the classic engine the window is the SDK's batching: `sdk.batch.delay` and
-      `sdk.batch.size`, which default to 5 minutes and 100000 records for this layout, each when left unset (100000
-      typed events are about 64 MiB at the 680 bytes per event measured in ConduitIO/conduit#3807). On arch-v2 the
-      engine batches with the pipeline's `sdk.batch.*`. Objects are cut at 64 MiB: arch-v2 stops a pipeline whose
-      destination acknowledges nothing for one minute (`pipeline.destination_withheld_acks`), and encoding a 256 MB
-      typed OCSF object alone took about 32 s on a fast machine. On arch-v2 keep `sdk.batch.size` so that a flush
-      encodes and uploads well under a minute. Records are acknowledged only after the `PutObject` of every object
-      that holds them; a restart redelivers the rest (duplicates under new keys, never an overwrite).
+    - **Window and object size.** Set `sdk.batch.size: 100000` and `sdk.batch.delay: 5m` (100000 typed events are
+      about 64 MiB at the 680 bytes per event measured in ConduitIO/conduit#3807). The destination's general defaults
+      (1000 records, 1 second) would cut objects of well under 1 MB, which Security Lake handles but at a high cost
+      per event. On the classic engine the SDK batches with these settings; on arch-v2 the engine batches with the
+      pipeline's settings and hands the connector none. The layout never changes them. It logs
+      `securitylake.small_objects` at Open when the settings it sees are below the recommended values, and
+      `securitylake.batch_unseen` when it sees no batching (always on arch-v2, where it cannot check). Objects are cut
+      at 64 MiB: arch-v2 stops a pipeline whose destination acknowledges nothing for one minute
+      (`pipeline.destination_withheld_acks`), and encoding a 256 MB typed OCSF object alone took about 32 s on a fast
+      machine. On arch-v2 keep `sdk.batch.size` so that a flush encodes and uploads well under a minute. Records are
+      acknowledged only after the `PutObject` of every object that holds them; a restart redelivers the rest
+      (duplicates under new keys, never an overwrite).
     - **No Open probe.** The conditional-write probe is not written under a lake location: the custom source's role
       cannot delete it, and the lake's lifecycle rule does not cover it. Every `PutObject` still sends
       `If-None-Match: *`, and no ACL header.
@@ -1337,8 +1343,9 @@ specification:
           Amazon Security Lake custom sources: one class per object under
           ext/<source>/<sourceVersion>/region=<r>/accountId=<a>/eventDay=<YYYYMMDD>/).
           security-lake needs format parquet, no prefix and no partitioner; it
-          writes no Open probe, and cuts objects at 64 MiB. A record it cannot
-          place fails with a securitylake.* code (see the README).
+          writes no Open probe, and cuts objects at 64 MiB. Set sdk.batch.size
+          100000 and sdk.batch.delay 5m with it (Open warns below them). A record
+          it cannot place fails with a securitylake.* code (see the README).
         type: string
         default: default
         validations:

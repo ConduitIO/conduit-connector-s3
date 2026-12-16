@@ -15,6 +15,7 @@
 package destination_test
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net/http"
@@ -29,6 +30,7 @@ import (
 	"github.com/conduitio/conduit-connector-s3/destination"
 	sdk "github.com/conduitio/conduit-connector-sdk"
 	"github.com/matryer/is"
+	"github.com/rs/zerolog"
 )
 
 func lakeParams() map[string]string {
@@ -54,16 +56,19 @@ func TestSecurityLake_OpenWritesNoProbe(t *testing.T) {
 	is.Equal(store.puts.Load(), int32(0))
 }
 
-// The layout's window: sdk.batch.size and sdk.batch.delay left at the
-// destination's defaults become 100000 records and 5 minutes, each on its own;
-// explicit values stay.
-func TestSecurityLake_BatchDefaults(t *testing.T) {
+// The layout never changes the batch settings (an explicit 1000 and 1s are
+// indistinguishable from the defaults); it warns with a code when what it
+// sees would cut small objects, or when it sees no batching (arch-v2
+// configures the plugin with 0).
+func TestSecurityLake_BatchSettingsKeptAndWarned(t *testing.T) {
 	is := is.New(t)
 	store := &ignoringStore{}
 	srv := httptest.NewServer(store)
 	t.Cleanup(srv.Close)
-	open := func(extra map[string]string) *destination.Config {
-		ctx := context.Background()
+	open := func(extra map[string]string) (*destination.Config, string) {
+		var logs bytes.Buffer
+		logger := zerolog.New(&logs)
+		ctx := logger.WithContext(context.Background())
 		t.Setenv("AWS_ENDPOINT_URL", "")
 		d := destination.NewDestination()
 		params := openParams(srv.URL, lakeParams())
@@ -72,21 +77,22 @@ func TestSecurityLake_BatchDefaults(t *testing.T) {
 		}
 		is.NoErr(sdk.Util.ParseConfig(ctx, params, d.Config(), s3Conn.Connector.NewSpecification().DestinationParams))
 		is.NoErr(d.Open(ctx))
-		return d.Config().(*destination.Config)
+		return d.Config().(*destination.Config), logs.String()
 	}
-	c := open(nil)
+	c, logs := open(nil)
+	is.Equal(c.BatchSize, 1000) // the destination default, kept
+	is.Equal(c.BatchDelay, time.Second)
+	is.True(strings.Contains(logs, destination.CodeSecurityLakeSmallObjects))
+	c, logs = open(map[string]string{"sdk.batch.size": "1000", "sdk.batch.delay": "1s"})
+	is.Equal(c.BatchSize, 1000) // explicit, kept
+	is.Equal(c.BatchDelay, time.Second)
+	is.True(strings.Contains(logs, destination.CodeSecurityLakeSmallObjects))
+	c, logs = open(map[string]string{"sdk.batch.size": "100000", "sdk.batch.delay": "5m"})
 	is.Equal(c.BatchSize, 100000)
 	is.Equal(c.BatchDelay, 5*time.Minute)
-	c = open(map[string]string{"sdk.batch.size": "50", "sdk.batch.delay": "10s"})
-	is.Equal(c.BatchSize, 50)
-	is.Equal(c.BatchDelay, 10*time.Second)
-	// each default on its own: a delay alone keeps the layout's size
-	c = open(map[string]string{"sdk.batch.delay": "10s"})
-	is.Equal(c.BatchSize, 100000)
-	is.Equal(c.BatchDelay, 10*time.Second)
-	c = open(map[string]string{"sdk.batch.size": "500"})
-	is.Equal(c.BatchSize, 500)
-	is.Equal(c.BatchDelay, 5*time.Minute)
+	is.True(!strings.Contains(logs, "securitylake.small_objects") && !strings.Contains(logs, "securitylake.batch_unseen"))
+	_, logs = open(map[string]string{"sdk.batch.size": "0", "sdk.batch.delay": "0s"})
+	is.True(strings.Contains(logs, destination.CodeSecurityLakeBatchUnseen))
 }
 
 // headerStore records the headers of every PutObject.

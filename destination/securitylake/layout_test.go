@@ -188,3 +188,52 @@ func TestRoute_DoesNotModifyRecord(t *testing.T) {
 	after, _ := json.Marshal(ev)
 	is.Equal(string(before), string(after))
 }
+
+// encodeSplit cuts at the byte limit: a group larger than the limit is split
+// until every object fits, and a row that alone exceeds it is refused with
+// CodeRecordTooLarge and its index (offset included), never written larger.
+func TestEncodeSplit(t *testing.T) {
+	is := is.New(t)
+	l := testLayout(t)
+	cc, err := l.class(3002)
+	is.NoErr(err)
+	var rows []map[string]any
+	for i := 0; i < 8; i++ {
+		r, err := l.Route(rec(authEvent()))
+		is.NoErr(err)
+		rows = append(rows, r.Row)
+	}
+	one, err := encodeSplit(cc, rows[:1], "zstd", 1<<30, 0)
+	is.NoErr(err)
+	two, err := encodeSplit(cc, rows[:2], "zstd", 1<<30, 0)
+	is.NoErr(err)
+	// a limit of two rows: eight rows split into objects within it, and
+	// every row is in exactly one of them
+	limit := len(two[0])
+	objs, err := encodeSplit(cc, rows, "zstd", limit, 0)
+	is.NoErr(err)
+	is.True(len(objs) >= 2)
+	total := int64(0)
+	for _, o := range objs {
+		is.True(len(o) <= limit)
+		total += readTable(t, o).NumRows()
+	}
+	is.Equal(total, int64(len(rows)))
+	// a limit below one row: the row is refused, with its index
+	_, err = encodeSplit(cc, rows, "zstd", len(one[0])-1, 5)
+	var e *Error
+	is.True(errors.As(err, &e))
+	is.Equal(e.Code, CodeRecordTooLarge)
+	is.Equal(e.Row, 5)
+}
+
+// An empty cloud.account.uid is no account: accountId=external (design 2b).
+func TestRoute_EmptyAccountIsExternal(t *testing.T) {
+	is := is.New(t)
+	l := testLayout(t)
+	ev := authEvent()
+	ev["cloud"].(map[string]any)["account"] = map[string]any{"uid": ""}
+	r, err := l.Route(rec(ev))
+	is.NoErr(err)
+	is.True(strings.Contains(r.Dir, "/accountId=external/"))
+}

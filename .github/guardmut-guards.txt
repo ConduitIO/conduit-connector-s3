@@ -36,6 +36,7 @@ securitylake-account
 securitylake-ack-after-put
 securitylake-class-routed
 securitylake-no-probe
+securitylake-record-too-large
 securitylake-time
 securitylake-version
 source-skips-probe-objects

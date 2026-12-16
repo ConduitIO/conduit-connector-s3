@@ -175,8 +175,9 @@ type Config struct {
 	// Amazon Security Lake custom sources: one class per object under
 	// ext/<source>/<sourceVersion>/region=<r>/accountId=<a>/eventDay=<YYYYMMDD>/).
 	// security-lake needs format parquet, no prefix and no partitioner; it
-	// writes no Open probe, and cuts objects at 64 MiB. A record it cannot
-	// place fails with a securitylake.* code (see the README).
+	// writes no Open probe, and cuts objects at 64 MiB. Set sdk.batch.size
+	// 100000 and sdk.batch.delay 5m with it (Open warns below them). A record
+	// it cannot place fails with a securitylake.* code (see the README).
 	Layout string `json:"layout" default:"default" validate:"inclusion=default|security-lake"`
 	// Custom sources for layout security-lake: comma-separated
 	// <class_uid>:<sourceName>:<sourceVersion> entries, one per OCSF class,
@@ -198,12 +199,14 @@ const (
 	LayoutSecurityLake = "security-lake"
 )
 
-// Security Lake defaults for sdk.batch.size and sdk.batch.delay, each applied
-// when its setting is left at the destination's general default: a window of
-// five minutes (Security Lake asks for objects every 5 minutes to 1 day) and
-// 100000 records, about 64 MiB of typed OCSF at the 680 bytes per event
-// measured for conduit#3807, the object cut.
+// Recommended sdk.batch.size and sdk.batch.delay for layout security-lake: a
+// window of five minutes (Security Lake asks for objects every 5 minutes to 1
+// day) and 100000 records, about 64 MiB of typed OCSF at the 680 bytes per
+// event measured for conduit#3807, the object cut. Open warns below them.
 const (
+	CodeSecurityLakeBatchUnseen  = "securitylake.batch_unseen"
+	CodeSecurityLakeSmallObjects = "securitylake.small_objects"
+
 	securityLakeBatchSize  = 100000
 	securityLakeBatchDelay = 5 * time.Minute
 )
