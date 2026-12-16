@@ -768,6 +768,21 @@ pipelines:
           # Type: string
           # Required: no
           aws.accessKeyId: ""
+          # An IAM role to assume with aws.accessKeyId and aws.secretAccessKey
+          # as the base credentials, for example the role Amazon Security Lake
+          # gives a custom source. The connector assumes it at Open (a refusal
+          # stops it with s3.auth.assume_role_failed) and refreshes the
+          # credentials before they expire. Requires the static keys; not
+          # combined with ambient credentials. With aws.endpoint set, STS is
+          # called at that endpoint.
+          # Type: string
+          # Required: no
+          aws.assumeRole.arn: ""
+          # The external ID the role's trust policy requires (Security Lake sets
+          # one for each custom source). Only with aws.assumeRole.arn.
+          # Type: string
+          # Required: no
+          aws.assumeRole.externalId: ""
           # The endpoint to connect to. Set this when using an S3-compatible
           # object store such as MinIO (for example http://localhost:9000).
           # Leave empty to use the default AWS endpoints. The AWS_ENDPOINT_URL
@@ -1125,6 +1140,21 @@ pipelines:
           # Type: string
           # Required: no
           aws.accessKeyId: ""
+          # An IAM role to assume with aws.accessKeyId and aws.secretAccessKey
+          # as the base credentials, for example the role Amazon Security Lake
+          # gives a custom source. The connector assumes it at Open (a refusal
+          # stops it with s3.auth.assume_role_failed) and refreshes the
+          # credentials before they expire. Requires the static keys; not
+          # combined with ambient credentials. With aws.endpoint set, STS is
+          # called at that endpoint.
+          # Type: string
+          # Required: no
+          aws.assumeRole.arn: ""
+          # The external ID the role's trust policy requires (Security Lake sets
+          # one for each custom source). Only with aws.assumeRole.arn.
+          # Type: string
+          # Required: no
+          aws.assumeRole.externalId: ""
           # The endpoint to connect to. Set this when using an S3-compatible
           # object store such as MinIO (for example http://localhost:9000).
           # Leave empty to use the default AWS endpoints. The AWS_ENDPOINT_URL

@@ -1,7 +1,7 @@
 name: guardmut
 
 # Guard-mutation gate. Data-path guards are marked with `// guard: <name>` in
-# source and destination. tools/guardmut (copied unchanged from
+# source, destination and config. tools/guardmut (copied unchanged from
 # ConduitIO/conduit-connector-http, itself from ConduitIO/conduit@f1b79bf78) removes each marked guard in turn and runs the
 # tests named by the marker; a guard whose removal leaves them green SURVIVED,
 # which fails the job unless it is in .github/guardmut-baseline.txt. The

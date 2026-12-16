@@ -63,6 +63,10 @@ type ClientParams struct {
 	Bucket          string
 	Endpoint        string
 	PathStyle       bool
+	// RoleARN and ExternalID assume a role with the static keys
+	// (aws.assumeRole.arn, aws.assumeRole.externalId).
+	RoleARN    string
+	ExternalID string
 }
 
 // ClientParams returns the client parameters of c.
@@ -74,6 +78,8 @@ func (c Config) ClientParams() ClientParams {
 		Bucket:          c.AWSBucket,
 		Endpoint:        c.AWSEndpoint,
 		PathStyle:       c.AWSPathStyle,
+		RoleARN:         c.AWSAssumeRoleARN,
+		ExternalID:      c.AWSAssumeRoleExternalID,
 	}
 }
 
@@ -132,11 +138,22 @@ func NewS3Client(ctx context.Context, p ClientParams, purpose Purpose) (*s3.Clie
 	if err := CheckCredentialPair(p.AccessKeyID, p.SecretAccessKey); err != nil {
 		return nil, Auth{}, err
 	}
+	if err := checkAssumeRole(p); err != nil {
+		return nil, Auth{}, err
+	}
 	if p.AccessKeyID != "" {
 		// Static keys: unchanged behavior, policy not consulted.
 		awsCfg, err := LoadAWSConfig(ctx, p.Region, p.AccessKeyID, p.SecretAccessKey, p.SessionToken)
 		if err != nil {
 			return nil, Auth{}, err
+		}
+		if p.RoleARN != "" {
+			awsCfg = assumeRole(awsCfg, p)
+			if purpose == PurposeOpen {
+				if err := verifyAssumeRole(ctx, awsCfg); err != nil {
+					return nil, Auth{}, err
+				}
+			}
 		}
 		return s3.NewFromConfig(awsCfg, func(o *s3.Options) {
 			if p.Endpoint != "" {

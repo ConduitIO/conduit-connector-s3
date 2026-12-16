@@ -142,6 +142,10 @@ type S3Config struct {
 	SSEKMSKeyID string
 	// ConditionalWrites sends If-None-Match: * with every PutObject.
 	ConditionalWrites bool
+	// RoleARN and ExternalID assume a role with the static keys
+	// (aws.assumeRole.*).
+	RoleARN    string
+	ExternalID string
 }
 
 // NewS3 takes an S3Config reference and produces an S3 Writer. The client is
@@ -156,6 +160,8 @@ func NewS3(ctx context.Context, cfg *S3Config) (*S3, error) {
 		Bucket:          cfg.Bucket,
 		Endpoint:        cfg.Endpoint,
 		PathStyle:       cfg.PathStyle,
+		RoleARN:         cfg.RoleARN,
+		ExternalID:      cfg.ExternalID,
 	}, s3config.PurposeOpen)
 	if err != nil {
 		return nil, err
