@@ -40,6 +40,7 @@ import (
 	awsConfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	s3config "github.com/conduitio/conduit-connector-s3/config"
 )
 
 const (
@@ -283,6 +284,12 @@ func (h *harness) scan() map[string][]int {
 		}
 		for _, o := range page.Contents {
 			key := aws.ToString(o.Key)
+			// The destination's Open probe object holds no records, and the
+			// probe deletes it right away, so a list-then-get can race it
+			// (#1185). Skip the reserved shape, as the source does.
+			if s3config.IsProbeKey(key) {
+				continue
+			}
 			if _, ok := h.cache[key]; ok {
 				continue
 			}
