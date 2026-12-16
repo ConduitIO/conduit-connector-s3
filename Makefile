@@ -63,11 +63,11 @@ test-acceptance:
 	@scripts/check-acceptance-report.sh acceptance-report.json
 
 # Guard mutation gate (tools/guardmut): removes each `// guard:` marker in
-# source and destination and requires the named tests to fail. No Docker:
+# source, destination and config and requires the named tests to fail. No Docker:
 # every guard names unit tests.
 .PHONY: guardmut
 guardmut:
-	cd tools && go run ./guardmut -root .. -dirs source,destination \
+	cd tools && go run ./guardmut -root .. -dirs source,destination,config \
 		-baseline ../.github/guardmut-baseline.txt -guards ../.github/guardmut-guards.txt -timeout 10m $(GUARDMUT_FLAGS)
 
 .PHONY: lint

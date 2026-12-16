@@ -72,7 +72,8 @@ func (s *Source) openNotifications(ctx context.Context, rp opencdc.Position) err
 	}
 
 	p := s.config.ClientParams()
-	awsCfg, err := config.LoadAWSConfig(ctx, p.Region, p.AccessKeyID, p.SecretAccessKey, p.SessionToken)
+	// The same static or assumed credentials as the S3 client.
+	awsCfg, err := config.AWSConfig(ctx, p)
 	if err != nil {
 		return err
 	}

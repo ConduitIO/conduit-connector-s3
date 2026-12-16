@@ -119,6 +119,8 @@ func (d *Destination) Open(ctx context.Context) error {
 		ServerSideEncryption: types.ServerSideEncryption(d.config.ServerSideEncryption),
 		SSEKMSKeyID:          d.config.SSEKMSKeyID,
 		ConditionalWrites:    d.config.ConditionalWrites,
+		RoleARN:              d.config.AWSAssumeRoleARN,
+		ExternalID:           d.config.AWSAssumeRoleExternalID,
 	})
 	if err != nil {
 		return err

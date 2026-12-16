@@ -99,6 +99,16 @@ type Config struct {
 	// fails with a 404 NoSuchBucket; without a prefix there is no key left and
 	// MinIO answers with a 400 MalformedXML. Leave false for AWS S3.
 	AWSPathStyle bool `json:"aws.pathStyle" default:"false"`
+	// An IAM role to assume with aws.accessKeyId and aws.secretAccessKey as
+	// the base credentials, for example the role Amazon Security Lake gives a
+	// custom source. The connector assumes it at Open (a refusal stops it
+	// with s3.auth.assume_role_failed) and refreshes the credentials before
+	// they expire. Requires the static keys; not combined with ambient
+	// credentials. With aws.endpoint set, STS is called at that endpoint.
+	AWSAssumeRoleARN string `json:"aws.assumeRole.arn"`
+	// The external ID the role's trust policy requires (Security Lake sets
+	// one for each custom source). Only with aws.assumeRole.arn.
+	AWSAssumeRoleExternalID string `json:"aws.assumeRole.externalId"`
 	// the S3 key prefix.
 	Prefix string
 }
