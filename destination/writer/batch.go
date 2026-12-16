@@ -28,6 +28,10 @@ type Batch struct {
 	// Dir is the partition directory under the key prefix, without leading
 	// or trailing slash; empty for no partitioning.
 	Dir string
+	// Body, when set, is the object already encoded (layout security-lake
+	// encodes per class itself); Format then only names the extension and
+	// content type.
+	Body []byte
 }
 
 // Bytes returns a byte representation for the Writer to write into a file.
@@ -37,6 +41,9 @@ type Batch struct {
 // those bytes when there are any and then returns the error, so that the
 // destination reports exactly the stored prefix as written.
 func (b *Batch) Bytes() ([]byte, error) {
+	if b.Body != nil {
+		return b.Body, nil
+	}
 	return b.Format.MakeBytes(b.Records)
 }
 

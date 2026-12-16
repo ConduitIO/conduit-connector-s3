@@ -23,6 +23,7 @@ import (
 	"github.com/conduitio/conduit-connector-s3/config"
 	"github.com/conduitio/conduit-connector-s3/destination/format"
 	"github.com/conduitio/conduit-connector-s3/destination/partitioner"
+	"github.com/conduitio/conduit-connector-s3/destination/securitylake"
 	sdk "github.com/conduitio/conduit-connector-sdk"
 )
 
@@ -168,6 +169,88 @@ type Config struct {
 	// The payload field for timestampExtractor "recordField", dots for nested
 	// fields (Kafka Connect: timestamp.field).
 	PartitionerTimestampField string `json:"partitioner.timestampField"`
+
+	// The object layout: "default" (the format's objects under prefix, with
+	// partitioner) or "security-lake" (OCSF 1.3.0 events as typed Parquet in
+	// Amazon Security Lake custom sources: one class per object under
+	// ext/<source>/<sourceVersion>/region=<r>/accountId=<a>/eventDay=<YYYYMMDD>/).
+	// security-lake needs format parquet, no prefix and no partitioner; it
+	// writes no Open probe, and cuts objects at 64 MiB. Set sdk.batch.size
+	// 100000 and sdk.batch.delay 5m with it (Open warns below them). A record
+	// it cannot place fails with a securitylake.* code (see the README).
+	Layout string `json:"layout" default:"default" validate:"inclusion=default|security-lake"`
+	// Custom sources for layout security-lake: comma-separated
+	// <class_uid>:<sourceName>:<sourceVersion> entries, one per OCSF class,
+	// as Security Lake created them (for example
+	// 3002:okta-auth:1.0). A record of another class fails with
+	// securitylake.class_unrouted.
+	SecurityLakeSources string `json:"securityLake.sources"`
+	// The accountId partition for layout security-lake (12 digits). A record
+	// whose cloud.account.uid differs fails with securitylake.account_mismatch;
+	// a record with no account goes to accountId=external.
+	SecurityLakeAccountID string `json:"securityLake.accountId"`
+	// The region partition for layout security-lake. Empty means aws.region.
+	SecurityLakeRegion string `json:"securityLake.region"`
+}
+
+// Values of layout.
+const (
+	LayoutDefault      = "default"
+	LayoutSecurityLake = "security-lake"
+)
+
+// Recommended sdk.batch.size and sdk.batch.delay for layout security-lake: a
+// window of five minutes (Security Lake asks for objects every 5 minutes to 1
+// day) and 100000 records, about 64 MiB of typed OCSF at the 680 bytes per
+// event measured for conduit#3807, the object cut. Open warns below them.
+const (
+	CodeSecurityLakeBatchUnseen  = "securitylake.batch_unseen"
+	CodeSecurityLakeSmallObjects = "securitylake.small_objects"
+
+	securityLakeBatchSize  = 100000
+	securityLakeBatchDelay = 5 * time.Minute
+)
+
+// SecurityLakeConfig returns the layout's configuration.
+func (c *Config) SecurityLakeConfig() (securitylake.Config, error) {
+	sources, err := securitylake.ParseSources(c.SecurityLakeSources)
+	if err != nil {
+		return securitylake.Config{}, fmt.Errorf("securityLake.sources: %w: %w", err, config.ErrInvalidParameterValue)
+	}
+	region := c.SecurityLakeRegion
+	if region == "" {
+		region = c.AWSRegion
+	}
+	cfg := securitylake.Config{Sources: sources, AccountID: c.SecurityLakeAccountID, Region: region}
+	if err := cfg.Validate(); err != nil {
+		return cfg, fmt.Errorf("layout security-lake: %w: %w", err, config.ErrInvalidParameterValue)
+	}
+	return cfg, nil
+}
+
+// validateSecurityLake checks the settings layout security-lake needs or
+// cannot use.
+func (c *Config) validateSecurityLake() error {
+	if c.Layout != LayoutSecurityLake {
+		return nil
+	}
+	switch {
+	case c.Format != format.Parquet:
+		return fmt.Errorf("layout security-lake writes Parquet; set format parquet: %w", config.ErrInvalidParameterValue)
+	case c.ParquetTyped:
+		return fmt.Errorf("layout security-lake types the columns from the OCSF schema; remove %s: %w", format.ConfigKeyParquetTyped, config.ErrInvalidParameterValue)
+	case c.Prefix != "":
+		return fmt.Errorf("layout security-lake writes under ext/<source>/<sourceVersion>/; remove prefix: %w", config.ErrInvalidParameterValue)
+	case c.Partitioner != "none" && c.Partitioner != "":
+		return fmt.Errorf("layout security-lake partitions by region, account and event day itself; set partitioner none: %w", config.ErrInvalidParameterValue)
+	}
+	switch format.Compression(c.Compression) {
+	case format.CompressionDefault, format.CompressionZstd, format.CompressionSnappy:
+	default:
+		return fmt.Errorf("layout security-lake writes zstd (the default) or snappy Parquet, not %q: %w", c.Compression, config.ErrInvalidParameterValue)
+	}
+	_, err := c.SecurityLakeConfig()
+	return err
 }
 
 // PartitionerConfig returns the partitioner settings.
@@ -216,6 +299,9 @@ func (c *Config) Validate(ctx context.Context) error {
 		return err
 	}
 	if err := c.validateEncryption(); err != nil {
+		return err
+	}
+	if err := c.validateSecurityLake(); err != nil {
 		return err
 	}
 	return c.ValidateAuth(ctx)

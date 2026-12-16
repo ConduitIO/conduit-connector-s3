@@ -85,6 +85,9 @@ type harness struct {
 	extraArgs []string
 
 	cache map[string][]int // object key -> line numbers in it
+	// parse reads the line numbers of an object; parseLines (JSON lines)
+	// unless a test sets another.
+	parse func(t *testing.T, key string, body []byte) []int
 }
 
 func newHarness(t *testing.T) *harness {
@@ -153,6 +156,13 @@ func (h *harness) writePipeline(input string, extraDest map[string]string) {
 		"format":              "json",
 	}
 	for k, v := range extraDest {
+		// An empty value removes the setting: Conduit's provisioning treats a
+		// pipeline file with an empty setting as changed on every start and
+		// recreates the pipeline, which drops its positions.
+		if v == "" {
+			delete(dest, k)
+			continue
+		}
 		dest[k] = v
 	}
 	keys := make([]string, 0, len(dest))
@@ -302,7 +312,11 @@ func (h *harness) scan() map[string][]int {
 			if err != nil {
 				h.t.Fatalf("read %s: %v", key, err)
 			}
-			h.cache[key] = parseLines(h.t, key, body)
+			parse := h.parse
+			if parse == nil {
+				parse = parseLines
+			}
+			h.cache[key] = parse(h.t, key, body)
 		}
 	}
 	return h.cache
@@ -329,7 +343,7 @@ func parseLines(t *testing.T, key string, body []byte) []int {
 func keyTime(t *testing.T, key string) time.Time {
 	// The name is <UnixNano>.json (v0.9.x) or <UnixNano>-<writer id>-<counter>.json
 	// (s3#1064); the timestamp is the leading field either way.
-	base := strings.TrimSuffix(path.Base(key), ".json")
+	base := strings.TrimSuffix(path.Base(key), path.Ext(key))
 	if i := strings.IndexByte(base, '-'); i >= 0 {
 		base = base[:i]
 	}
@@ -522,6 +536,27 @@ func coverage(objs map[string][]int, n int) int {
 		}
 	}
 	return c
+}
+
+// resumedPastStart reports whether some run after the first started past
+// line 1: its lowest line is above 1, so the position it resumed from was
+// persisted.
+func (h *harness) resumedPastStart() bool {
+	perRun := make([]int, len(h.runs))
+	for key, ls := range h.scan() {
+		r := h.runOf(keyTime(h.t, key))
+		for _, l := range ls {
+			if r >= 0 && (perRun[r] == 0 || l < perRun[r]) {
+				perRun[r] = l
+			}
+		}
+	}
+	for r := 1; r < len(perRun); r++ {
+		if perRun[r] > 1 {
+			return true
+		}
+	}
+	return false
 }
 
 // check evaluates the invariants on the bucket.

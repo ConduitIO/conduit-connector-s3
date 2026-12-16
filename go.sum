@@ -124,6 +124,8 @@ github.com/conduitio/conduit-connector-protocol v0.12.1 h1:9cej2SoxnhUToGtdxY4mu
 github.com/conduitio/conduit-connector-protocol v0.12.1/go.mod h1:zruT/OMBo4I3P4/uhnkhphZfa0wgsXYzckqRQdwa3Zk=
 github.com/conduitio/conduit-connector-sdk v0.18.2 h1:jpgDAktDfYFytxQBsDuAl69VdkczDvJ6LrPslTYu1Qg=
 github.com/conduitio/conduit-connector-sdk v0.18.2/go.mod h1:vmMyVS9ut03g47HXBJotdOTujnYtrgxhqMoA4Fj3YyQ=
+github.com/conduitio/conduit-processor-ocsf-validate v0.1.0 h1:hFUKJnbh6pmpKBqbRYCIHlKtYOYlo7S85Nwl9H3c5/U=
+github.com/conduitio/conduit-processor-ocsf-validate v0.1.0/go.mod h1:XrKoxQZBLETK+XTDByw9aPWh5lDqF8gaNzLsf9Ppzuw=
 github.com/conduitio/evolviconf v0.1.1 h1:IKacjKLc8r0h0Epi0Eo1O4/aoZLb4Z7JFb3xKd6gCTw=
 github.com/conduitio/evolviconf v0.1.1/go.mod h1:y8ogfy/dDvXKWzKVUKY8089qPV61OvoKLnyyiGJNuwo=
 github.com/conduitio/evolviconf/evolviyaml v0.1.0 h1:nMW7CROIMtHhscm/QLMpMs7uCPp6O2dS4CfU9bhugd4=

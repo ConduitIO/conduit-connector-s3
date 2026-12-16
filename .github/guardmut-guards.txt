@@ -32,6 +32,13 @@ redrive-dlq-must-be-read
 resume-object-gone-stops
 retention-exceeded-without-reconcile-stops
 route-must-cover-events
+securitylake-account
+securitylake-ack-after-put
+securitylake-class-routed
+securitylake-no-probe
+securitylake-record-too-large
+securitylake-time
+securitylake-version
 source-skips-probe-objects
 stale-upload-fails-closed
 stop-forgets-messages

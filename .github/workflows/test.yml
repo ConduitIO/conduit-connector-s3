@@ -16,6 +16,23 @@ jobs:
         with:
           go-version-file: 'go.mod'
 
+      # DuckDB reads the Security Lake layout's golden Parquet as an
+      # independent reader (TestGolden_DuckDB fails in CI without it). Pinned
+      # by version and by the tarball's SHA-256, not the release's own
+      # checksums.
+      - name: Install DuckDB
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DUCKDB_VERSION: v2.0.1
+          DUCKDB_SHA256: b676268be4d39e4e41a904442c9796c9914e645cc085c7505f048f2c992b5eca
+        run: |
+          mkdir -p "$RUNNER_TEMP/duckdb"
+          cd "$RUNNER_TEMP/duckdb"
+          gh release download "$DUCKDB_VERSION" -R duckdb/duckdb -p 'duckdb-cli-linux-amd64.tar.gz'
+          echo "$DUCKDB_SHA256  duckdb-cli-linux-amd64.tar.gz" | sha256sum -c -
+          tar xzf duckdb-cli-linux-amd64.tar.gz
+          echo "DUCKDB_BIN=$RUNNER_TEMP/duckdb/duckdb" >> "$GITHUB_ENV"
+
       - name: Test
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}

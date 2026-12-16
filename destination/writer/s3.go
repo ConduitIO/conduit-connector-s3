@@ -61,6 +61,8 @@ type S3 struct {
 	// the store refuses to replace an existing object instead of silently
 	// overwriting it.
 	ConditionalWrites bool
+	// NoACL sends no x-amz-acl header (see S3Config.NoACL).
+	NoACL bool
 
 	// id is random per writer and seq counts its writes: together they make
 	// every key unique by construction (see objectName).
@@ -146,6 +148,10 @@ type S3Config struct {
 	// (aws.assumeRole.*).
 	RoleARN    string
 	ExternalID string
+	// NoACL sends no x-amz-acl header. Layout security-lake sets it: a
+	// Security Lake bucket's ownership setting decides the ACL, and the
+	// writes verified against a real lake sent none (#3807, SL7).
+	NoACL bool
 }
 
 // NewS3 takes an S3Config reference and produces an S3 Writer. The client is
@@ -177,6 +183,7 @@ func NewS3(ctx context.Context, cfg *S3Config) (*S3, error) {
 		KeyPrefix:         cfg.KeyPrefix,
 		FilesWritten:      make([]string, 0, S3FilesWrittenLength),
 		ConditionalWrites: cfg.ConditionalWrites,
+		NoACL:             cfg.NoACL,
 		id:                id,
 		now:               time.Now,
 
@@ -251,7 +258,9 @@ func (w *S3) Write(ctx context.Context, batch *Batch) error {
 	// Invariant 1: only the records in the object PutObject just confirmed
 	// are reported as written; a refused record and everything after it are
 	// left to the caller to nack (Batch.Written).
-	w.Position = batch.Records[batch.Written(refused)-1].Position
+	if n := batch.Written(refused); n > 0 {
+		w.Position = batch.Records[n-1].Position
+	}
 
 	return refused
 }
@@ -278,6 +287,9 @@ func (w *S3) putInput(key string, body []byte, contentType string) *s3.PutObject
 	}
 	if w.SSEKMSKeyID != "" {
 		input.SSEKMSKeyId = aws.String(w.SSEKMSKeyID)
+	}
+	if w.NoACL {
+		input.ACL = ""
 	}
 	if w.ConditionalWrites {
 		// Invariant 1 and 3: never replace an object whose records may

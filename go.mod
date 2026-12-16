@@ -17,6 +17,7 @@ require (
 	github.com/conduitio/conduit-commons v0.14.0
 	github.com/conduitio/conduit-connector-protocol v0.12.1
 	github.com/conduitio/conduit-connector-sdk v0.18.2
+	github.com/conduitio/conduit-processor-ocsf-validate v0.1.0
 	github.com/google/uuid v1.6.0
 	github.com/iskorotkov/avro/v2 v2.35.1
 	github.com/matryer/is v1.4.1
