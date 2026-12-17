@@ -41,16 +41,21 @@ const (
 	ColKey       = "key"
 	ColMetadata  = "metadata"
 	ColPayload   = "payload"
+	ColBefore    = "before"
 )
 
 // Schema is the envelope layout: the default layout's columns operation,
 // position, key and metadata, and a payload struct column built by Columns
-// from the record's payload schema.
+// from the record's payload schema. An object in which any record carries a
+// before image has one more column, before, of the payload's type; objects
+// without before images are unchanged.
 type Schema struct {
-	Subject string
-	Version int
-	payload *Columns
-	arrow   *arrow.Schema
+	Subject     string
+	Version     int
+	payload     *Columns
+	before      *Columns
+	arrow       *arrow.Schema
+	arrowBefore *arrow.Schema
 }
 
 // Compile maps an Avro payload schema to the object schema. The root must
@@ -64,16 +69,27 @@ func Compile(subject string, version int, avroText []byte) (*Schema, error) {
 		}
 		return nil, err
 	}
+	// The before image has the payload's schema (Conduit's payload schema
+	// describes Payload.Before and Payload.After); compiled again so its
+	// refusals name the before column.
+	before, err := CompileColumns(ColBefore, avroText)
+	if err != nil {
+		return nil, err
+	}
 	meta := arrow.MapOf(arrow.BinaryTypes.String, arrow.BinaryTypes.String)
-	sch := arrow.NewSchema([]arrow.Field{
+	fields := []arrow.Field{
 		{Name: ColOperation, Type: arrow.BinaryTypes.String},
 		{Name: ColPosition, Type: arrow.BinaryTypes.Binary},
 		{Name: ColKey, Type: arrow.BinaryTypes.Binary, Nullable: true},
 		{Name: ColMetadata, Type: meta},
 		// a delete has no payload
 		{Name: ColPayload, Type: arrow.StructOf(cols.Fields()...), Nullable: true},
-	}, nil)
-	return &Schema{Subject: subject, Version: version, payload: cols, arrow: sch}, nil
+	}
+	withBefore := append(append([]arrow.Field{}, fields...),
+		// null for a record without a before image
+		arrow.Field{Name: ColBefore, Type: arrow.StructOf(before.Fields()...), Nullable: true})
+	return &Schema{Subject: subject, Version: version, payload: cols, before: before,
+		arrow: arrow.NewSchema(fields, nil), arrowBefore: arrow.NewSchema(withBefore, nil)}, nil
 }
 
 // Arrow returns the Arrow schema of the objects.
@@ -86,6 +102,7 @@ type row struct {
 	key      []byte
 	metadata map[string]string
 	payload  map[string]any // nil: no payload
+	before   map[string]any // nil: no before image
 }
 
 // Check refuses a record whose payload does not fit the schema exactly.
@@ -118,6 +135,14 @@ func (s *Schema) row(r opencdc.Record) (row, error) {
 	default:
 		return row{}, refuse(CodePayloadNotStructured, ColPayload, "unsupported payload type %T", p)
 	}
+	// Invariant 6: the before image is stored in its own column, typed like
+	// the payload, or the record is refused; it is never dropped.
+	var err error
+	// guard: typed-parquet-before-image tests=TestEncode_BeforeImage pkgs=./destination/format/typedparquet
+	out.before, err = s.beforeRow(r)
+	if err != nil {
+		return row{}, err
+	}
 	return out, nil
 }
 
@@ -148,7 +173,14 @@ func (c Codec) compression() (compress.Compression, error) {
 
 // Encode writes records, all of which must pass Check, as one Parquet object.
 func (s *Schema) Encode(records []opencdc.Record, c Codec) ([]byte, error) {
-	b := array.NewRecordBuilder(memory.NewGoAllocator(), s.arrow)
+	sch := s.arrow
+	for _, r := range records {
+		if hasBefore(r) {
+			sch = s.arrowBefore
+			break
+		}
+	}
+	b := array.NewRecordBuilder(memory.NewGoAllocator(), sch)
 	defer b.Release()
 	for _, r := range records {
 		rw, err := s.row(r)
@@ -173,19 +205,50 @@ func (s *Schema) Encode(records []opencdc.Record, c Codec) ([]byte, error) {
 			mb.KeyBuilder().(*array.StringBuilder).Append(k)               //nolint:forcetypeassert // see above
 			mb.ItemBuilder().(*array.StringBuilder).Append(rw.metadata[k]) //nolint:forcetypeassert // see above
 		}
-		pb := b.Field(4).(*array.StructBuilder) //nolint:forcetypeassert // see above
-		if rw.payload == nil {
-			pb.AppendNull()
-			continue
-		}
-		pb.Append(true)
-		if err := s.payload.Append(StructFieldBuilders(pb), rw.payload); err != nil {
+		if err := appendStruct(b.Field(4).(*array.StructBuilder), s.payload, rw.payload); err != nil { //nolint:forcetypeassert // see above
 			return nil, err
+		}
+		if sch == s.arrowBefore {
+			if err := appendStruct(b.Field(5).(*array.StructBuilder), s.before, rw.before); err != nil { //nolint:forcetypeassert // see above
+				return nil, err
+			}
 		}
 	}
 	rec := b.NewRecordBatch()
 	defer rec.Release()
-	return WriteParquet(s.arrow, rec, c)
+	return WriteParquet(sch, rec, c)
+}
+
+// beforeRow normalizes the record's before image; nil when it has none.
+func (s *Schema) beforeRow(r opencdc.Record) (map[string]any, error) {
+	switch b := r.Payload.Before.(type) {
+	case nil:
+	case opencdc.RawData:
+		if len(b) > 0 {
+			return nil, refuse(CodePayloadNotStructured, ColBefore,
+				"the before image is raw bytes; typed Parquet needs it decoded with the payload schema (keep sdk.schema.extract.payload.enabled on, the default)")
+		}
+	case opencdc.StructuredData:
+		return s.before.Normalize(b)
+	default:
+		return nil, refuse(CodePayloadNotStructured, ColBefore, "unsupported before image type %T", b)
+	}
+	return nil, nil
+}
+
+// hasBefore reports whether the record carries a before image.
+func hasBefore(r opencdc.Record) bool {
+	return r.Payload.Before != nil && len(r.Payload.Before.Bytes()) > 0
+}
+
+// appendStruct appends one struct value, or null for a nil map.
+func appendStruct(sb *array.StructBuilder, cols *Columns, v map[string]any) error {
+	if v == nil {
+		sb.AppendNull()
+		return nil
+	}
+	sb.Append(true)
+	return cols.Append(StructFieldBuilders(sb), v)
 }
 
 // WriteParquet writes one record batch as a Parquet object with codec c. The

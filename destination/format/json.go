@@ -23,26 +23,31 @@ import (
 
 type jsonRecord struct {
 	// TODO save schema type
-	Operation string            `json:"Operation"`
-	Position  string            `json:"Position"`
-	Payload   string            `json:"Payload"`
-	Key       string            `json:"Key"`
-	Metadata  map[string]string `json:"Metadata"`
+	Operation string `json:"Operation"`
+	Position  string `json:"Position"`
+	Payload   string `json:"Payload"`
+	// Before is the record's before image (Payload.Before), absent when the
+	// record has none. Invariant 6: an update or delete keeps its old row.
+	Before   string            `json:"Before,omitempty"`
+	Key      string            `json:"Key"`
+	Metadata map[string]string `json:"Metadata"`
 }
 
 func makeJSONBytes(records []opencdc.Record) ([]byte, error) {
 	buf := bytes.NewBuffer([]byte{})
 
 	for _, r := range records {
-		r := jsonRecord{
+		jr := jsonRecord{
 			Operation: r.Operation.String(),
 			Position:  string(r.Position),
 			Payload:   dataString(r.Payload.After),
 			Key:       dataString(r.Key),
 			Metadata:  r.Metadata,
 		}
+		// guard: json-before-image tests=TestEncoder_BeforeImage pkgs=./destination/format
+		jr.Before = dataString(r.Payload.Before)
 
-		bytes, err := json.Marshal(r)
+		bytes, err := json.Marshal(jr)
 		if err != nil {
 			return nil, err
 		}

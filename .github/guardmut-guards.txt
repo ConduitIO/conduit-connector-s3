@@ -7,12 +7,14 @@ ack-from-own-run-only
 assume-role-needs-static-keys
 assume-role-refresh-coded
 assume-role-verified-at-open
+bytearray-before-image
 conditional-write-probe
 cursor-inside-object
 cursor-needs-reader
 delete-after-final-ack
 empty-object-counts-as-done
 foreign-object-stops
+json-before-image
 last-record-carries-object-position
 listing-lossy-refused
 listing-refuses-notification-position
@@ -20,6 +22,7 @@ mode-switch-requires-reset
 multipart-hold-off-refused
 notification-versioning-or-immutable
 notified-object-never-skipped
+parquet-before-image
 parquet-column-length
 parquet-row-group-checked
 producer-must-be-verified
@@ -35,6 +38,7 @@ retention-exceeded-without-reconcile-stops
 route-must-cover-events
 securitylake-account
 securitylake-ack-after-put
+securitylake-before-image
 securitylake-class-routed
 securitylake-no-probe
 securitylake-record-too-large
@@ -45,6 +49,7 @@ stale-upload-fails-closed
 stop-forgets-messages
 template-check-both-directions
 template-range-widened
+typed-parquet-before-image
 typed-parquet-date-whole-day
 typed-parquet-decimal-precision
 typed-parquet-decimal-scale

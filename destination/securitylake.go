@@ -103,6 +103,13 @@ func (d *Destination) writeSecurityLake(ctx context.Context, records []opencdc.R
 	routed := make([]securitylake.Routed, 0, len(records))
 	limit, stopErr := len(records), error(nil)
 	for i, r := range records {
+		// Invariant 6: an OCSF event row has no place for a before image, so
+		// a record that carries one is refused unless the loss is accepted.
+		// guard: securitylake-before-image tests=TestSecurityLake_BeforeImage
+		if format.HasBeforeImage(r) && !d.encoder.AllowBeforeImageLoss {
+			limit, stopErr = i, &format.RecordError{Index: i, Position: r.Position, Err: format.BeforeImageError("layout security-lake", r)}
+			break
+		}
 		rt, err := d.lake.Route(r)
 		if err != nil {
 			// Refused: this record is nacked (to the DLQ), the ones before it
