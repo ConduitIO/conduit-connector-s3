@@ -569,6 +569,7 @@ func TestSource_MinIO(t *testing.T) {
 		source.ConfigKeyPollingPeriod:      "100ms",
 		// The test bucket is unversioned; the refusal is covered by TestMinIO_Versioning*.
 		source.ConfigKeyAllowUnversionedBucket: "true",
+		source.ConfigKeyAllowLossyListing:      "true", // listing mode; the refusal is TestOpen_ListingLossy
 	}
 
 	client := newEndpointS3Client(t, cfg)
@@ -870,6 +871,7 @@ func parseIntegrationConfig() (map[string]string, error) {
 		// Real-AWS test buckets are not necessarily versioned; the refusal is
 		// covered by TestMinIO_Versioning* and TestOpen_Versioning.
 		source.ConfigKeyAllowUnversionedBucket: "true",
+		source.ConfigKeyAllowLossyListing:      "true", // listing mode; the refusal is TestOpen_ListingLossy
 	}, nil
 }
 

@@ -192,6 +192,7 @@ pipelines:
           prefix: "in/"
           lookbackPeriod: %q
           pollingPeriod: "500ms"
+          cdc.allowLossyListing: "true"
           reader.format: "jsonl"
           reader.compression: "gzip"
       - id: dst

@@ -121,6 +121,9 @@ func openAgainst(t *testing.T, store http.Handler, extra map[string]string) (str
 		config.ConfigKeyAWSPathStyle:         "true",
 		"sdk.schema.extract.key.enabled":     "false",
 		"sdk.schema.extract.payload.enabled": "false",
+		// These tests probe the listing-mode checks after the lossy-listing
+		// refusal; TestOpen_ListingLossy covers the refusal itself.
+		source.ConfigKeyAllowLossyListing: "true",
 	}
 	for k, v := range extra {
 		cfg[k] = v
@@ -170,12 +173,16 @@ func TestOpen_Probes(t *testing.T) {
 	})
 	t.Run("short lookback warns", func(t *testing.T) {
 		is := is.New(t)
-		for _, lb := range []string{"0s", "10s"} {
-			logs, err := openAgainst(t, &probeStore{}, map[string]string{source.ConfigKeyLookbackPeriod: lb})
-			is.NoErr(err)
-			is.True(strings.Contains(logs, "s3.source.lookback_short"))
-		}
-		logs, err := openAgainst(t, &probeStore{}, map[string]string{source.ConfigKeyLookbackPeriod: "30s"})
+		logs, err := openAgainst(t, &probeStore{}, map[string]string{source.ConfigKeyLookbackPeriod: "10s"})
+		is.NoErr(err)
+		is.True(strings.Contains(logs, "s3.source.lookback_short"))
+		// 0 is no longer a warning of its own: it needs cdc.allowLossyListing
+		// (set by openAgainst), whose error-level line names it.
+		logs, err = openAgainst(t, &probeStore{}, map[string]string{source.ConfigKeyLookbackPeriod: "0s"})
+		is.NoErr(err)
+		is.True(strings.Contains(logs, `"level":"error"`))
+		is.True(strings.Contains(logs, "lookbackPeriod 0"))
+		logs, err = openAgainst(t, &probeStore{}, map[string]string{source.ConfigKeyLookbackPeriod: "30s"})
 		is.NoErr(err)
 		is.True(!strings.Contains(logs, "s3.source.lookback_short"))
 	})
@@ -230,6 +237,70 @@ func TestOpen_Versioning(t *testing.T) {
 // cdc.multipartHold=false makes every multipart upload longer than
 // lookbackPeriod silently missed, so Open refuses it unless
 // cdc.allowMissedUploads accepts the loss.
+// TestOpen_ListingLossy: listing mode (the default) misses change events with
+// no error (limits b, c, e, f), so Open refuses it unless
+// cdc.allowLossyListing is set, and with it logs one error-level line naming
+// the limits. The refusal comes before any request to the store.
+func TestOpen_ListingLossy(t *testing.T) {
+	t.Run("refused without the opt-in, before any request", func(t *testing.T) {
+		is := is.New(t)
+		store := &countingStore{}
+		_, err := openAgainst(t, store, map[string]string{source.ConfigKeyAllowLossyListing: "false"})
+		is.True(errors.Is(err, source.ErrListingLossy))
+		for _, want := range []string{"(b)", "(c)", "(e)", "(f)", "mode: notifications", source.ConfigKeyAllowLossyListing, "#1183"} {
+			is.True(strings.Contains(err.Error(), want))
+		}
+		is.Equal(store.requests.Load(), int32(0)) // refused before talking to the store
+	})
+	t.Run("lookbackPeriod 0 is refused too", func(t *testing.T) {
+		is := is.New(t)
+		_, err := openAgainst(t, &probeStore{}, map[string]string{source.ConfigKeyAllowLossyListing: "false", source.ConfigKeyLookbackPeriod: "0s"})
+		is.True(errors.Is(err, source.ErrListingLossy))
+		is.True(strings.Contains(err.Error(), "lookbackPeriod 0"))
+	})
+	t.Run("opt-in opens and logs the limits at error level", func(t *testing.T) {
+		is := is.New(t)
+		logs, err := openAgainst(t, &probeStore{}, map[string]string{source.ConfigKeyAllowLossyListing: "true"})
+		is.NoErr(err)
+		var line string
+		for _, l := range strings.Split(logs, "\n") {
+			if strings.Contains(l, `"code":"s3.source.listing_lossy"`) {
+				is.Equal(line, "") // exactly one line
+				line = l
+			}
+		}
+		is.True(strings.Contains(line, `"level":"error"`))
+		for _, want := range []string{"(b)", "(c)", "(e)", "(f)", "mode: notifications"} {
+			is.True(strings.Contains(line, want))
+		}
+	})
+	t.Run("notification mode is not refused", func(t *testing.T) {
+		is := is.New(t)
+		_, err := openAgainst(t, &probeStore{}, map[string]string{
+			source.ConfigKeyAllowLossyListing: "false",
+			source.ConfigKeyMode:              source.ModeNotifications,
+			"notifications.queueURL":          "https://sqs.us-east-1.amazonaws.com/123456789012/q",
+			"notifications.envelope":          "direct",
+			"reconcile.producer":              "other",
+		})
+		// It fails later (the fake store is no SQS queue), but not on the
+		// lossy-listing refusal.
+		is.True(err != nil)
+		is.True(!errors.Is(err, source.ErrListingLossy))
+	})
+}
+
+// countingStore counts the requests it gets and answers like probeStore.
+type countingStore struct {
+	probeStore
+	requests atomic.Int32
+}
+
+func (c *countingStore) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	c.requests.Add(1)
+	c.probeStore.ServeHTTP(w, r)
+}
+
 func TestOpen_MultipartHoldOff(t *testing.T) {
 	is := is.New(t)
 	_, err := openAgainst(t, &probeStore{}, map[string]string{source.ConfigKeyMultipartHold: "false"})
@@ -245,7 +316,7 @@ func TestOpen_MultipartHoldOff(t *testing.T) {
 func TestSource_VersioningSuspendedWhileRunning(t *testing.T) {
 	run := func(t *testing.T, store *probeStore, flip func(), extra map[string]string) error {
 		t.Helper()
-		cfg := map[string]string{source.ConfigKeyPollingPeriod: "50ms"}
+		cfg := map[string]string{source.ConfigKeyPollingPeriod: "50ms", source.ConfigKeyAllowLossyListing: "true"}
 		for k, v := range extra {
 			cfg[k] = v
 		}

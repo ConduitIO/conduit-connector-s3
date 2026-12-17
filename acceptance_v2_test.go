@@ -168,6 +168,9 @@ func (d *acceptanceDriver) base() config.Config {
 func (d *acceptanceDriver) SourceConfig(*testing.T) config.Config {
 	c := d.base()
 	c["pollingPeriod"] = "200ms"
+	// The suite runs the source in listing mode (the default), which Open
+	// refuses with s3.source.listing_lossy unless the loss is accepted by name.
+	c["cdc.allowLossyListing"] = "true"
 	return c
 }
 
