@@ -704,7 +704,7 @@ specification:
       settings come in a later release. The role's sessions last one hour.
     - **Retention.** The lake expires objects by when they were written, not by `eventDay`, so a late event lives the
       full retention from its write.
-  version: v0.16.0
+  version: v0.17.0
   author: Meroxa, Inc.
   source:
     parameters:
