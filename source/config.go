@@ -45,6 +45,7 @@ const (
 	ConfigKeyMaxPendingUploadAge    = "cdc.maxPendingUploadAge"
 	ConfigKeyAllowMissedUploads     = "cdc.allowMissedUploads"
 	ConfigKeyAllowUnversionedBucket = "cdc.allowUnversionedBucket"
+	ConfigKeyAllowLossyListing      = "cdc.allowLossyListing"
 
 	ConfigKeyReaderFormat         = "reader.format"
 	ConfigKeyReaderCompression    = "reader.compression"
@@ -84,8 +85,9 @@ type Config struct {
 	// cdc.maxEarlyObjects, the rest when they settle, so this is also the
 	// maximum extra latency on a busy bucket. Positions resume exactly
 	// whatever the value. 30s or more is supported; 1s to 29s is deprecated
-	// (a warning; rejected in a later release); 0 is accepted but lossy for
-	// late-visible objects; above 24h is rejected.
+	// (a warning; rejected in a later release); above 24h is rejected. Any
+	// value, 0 included, is lossy for an object visible later than this:
+	// listing mode needs cdc.allowLossyListing (see there).
 	LookbackPeriod time.Duration `json:"lookbackPeriod" default:"5m"`
 
 	// The largest number of new objects delivered before they settle (the
@@ -133,6 +135,16 @@ type Config struct {
 	// bucket (needs s3:GetBucketVersioning to verify), or set this to true to
 	// accept that deletes are not captured and overwrites arrive as creates.
 	AllowUnversionedBucket bool `json:"cdc.allowUnversionedBucket" default:"false"`
+	// UNSAFE, can lose change events. Change capture in listing mode (the
+	// default mode) misses, with no error: (b) an object that becomes visible
+	// later than lookbackPeriod after its LastModified (replica lag, a slow
+	// PUT, a restore); (c) an identical re-put within the same second; (e) in
+	// a versioned bucket, intermediate versions written within one poll (only
+	// the latest is emitted); (f) an undelete, or a permanent delete of the
+	// latest version. Open refuses listing mode with the error code
+	// s3.source.listing_lossy unless this is true. Use mode: notifications for
+	// lossless change capture (ConduitIO/conduit-connector-s3#1183).
+	AllowLossyListing bool `json:"cdc.allowLossyListing" default:"false"`
 
 	// How an object is split into records. object (the default) emits the
 	// whole object as one record, as before. jsonl emits one record per
@@ -164,9 +176,11 @@ type Config struct {
 	ReaderParquetMaxRowGroupBytes int64 `json:"reader.parquet.maxRowGroupBytes" default:"268435456"`
 
 	// How the source finds new objects. listing (the default) lists the
-	// bucket every pollingPeriod. notifications reads S3 event notifications
-	// from an SQS queue and reconciles against the bucket listing (see
-	// "Notification mode").
+	// bucket every pollingPeriod; it can miss change events (see
+	// cdc.allowLossyListing) and Open refuses it unless
+	// cdc.allowLossyListing is true. notifications reads S3 event
+	// notifications from an SQS queue and reconciles against the bucket
+	// listing (see "Notification mode").
 	Mode string `json:"mode" default:"listing" validate:"inclusion=listing|notifications"`
 	// The URL of the SQS queue that receives the bucket's event
 	// notifications (notification mode).

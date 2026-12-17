@@ -47,6 +47,35 @@ every `pollingPeriod` and detecting any change that happened after a certain
 timestamp. These changes (update, delete, create) are then inserted into a
 buffer that is checked on each Read request.
 
+**Listing mode loses change events, so `Open` refuses it by default.** Listing
+mode (`mode: listing`, the default) misses these with no error:
+
+* **(b)** an object that becomes visible in listings later than `lookbackPeriod`
+  after its `LastModified` (replica lag, a slow PUT, a restore) is never
+  delivered; with `lookbackPeriod: 0` any late-visible object can be missed;
+* **(c)** an identical re-put of an object within the same second is not seen;
+* **(e)** in a versioned bucket, versions written and superseded within one poll
+  are collapsed to the latest;
+* **(f)** an undelete (a removed delete marker) and a permanent delete of the
+  latest version are not emitted.
+
+`Open` refuses listing mode with the error code `s3.source.listing_lossy`, which
+names these limits. Every source runs change capture after its snapshot, so
+this applies to every listing-mode source. Use `mode: notifications` (see
+"Notification mode") for lossless change capture. To keep listing mode and
+accept the loss, set `cdc.allowLossyListing: true`: the source then logs one
+error-level line with the code `s3.source.listing_lossy` naming the limits at
+every `Open`, and runs as before. Tracked in
+[#1183](https://github.com/ConduitIO/conduit-connector-s3/issues/1183) and
+[#1150](https://github.com/ConduitIO/conduit-connector-s3/issues/1150).
+
+**Upgrading a listing pipeline.** After the upgrade, a pipeline that ran in
+listing mode stops at `Open` with `s3.source.listing_lossy`. Either move it to
+`mode: notifications` (which needs a reset to a new snapshot; see "Notification
+mode"), or add `cdc.allowLossyListing: true` to keep exactly the behaviour it had.
+No position format changes. To roll back, remove that setting first: older
+versions do not know it and refuse it as an unknown parameter.
+
 * Bucket versioning must be enabled. Without it a delete is never reported
   and an overwrite is reported as a create, so `Open` refuses an unversioned
   (or versioning-suspended) bucket with the error code
@@ -143,7 +172,8 @@ The connector goes through two modes.
   with a timestamp in the future, which only an older release could have
   written, is clamped to this machine's clock with a warning.
 
-  Known limits (listing cannot see these, or sees them too late):
+  Known limits (listing cannot see these, or sees them too late; limits b, c,
+  e and f are why `Open` refuses listing mode without `cdc.allowLossyListing`):
   * an upload that takes longer than `lookbackPeriod` to complete would be
     missed when newer objects were seen in the meantime (a multipart upload
     carries its initiation time), so every in-progress multipart upload the
@@ -161,7 +191,7 @@ The connector goes through two modes.
     turns this tracking off and loses such uploads, so `Open` refuses it
     with the error code `s3.source.multipart_hold_disabled` unless
     `cdc.allowMissedUploads` is `true` as well;
-  * replica buckets whose replication lag exceeds `lookbackPeriod`;
+  * (b) replica buckets whose replication lag exceeds `lookbackPeriod`;
   * a multipart upload that shares its initiation second with another object
     of the same key (a version already listed, or a second upload) is not
     tracked: it holds the settled cut instead (log code
@@ -180,17 +210,17 @@ The connector goes through two modes.
     logs the upload at error level with the code
     `s3.source.stale_upload_ignored` and goes on, and its object can be
     missed silently. Do not set it unless you accept that;
-  * an identical re-put of an object within the same second is not seen as a
-    change;
+  * (c) an identical re-put of an object within the same second is not seen as
+    a change;
   * in an unversioned bucket an overwrite is reported as a create (there is
     no older version to compare with) and a delete is not reported, so the
     source refuses such a bucket at `Open` (error code
     `s3.source.bucket_unversioned`) unless `cdc.allowUnversionedBucket` is
     `true`; see the CDC section above;
-  * in a versioned bucket intermediate versions that appear and are
-    superseded within one poll are not emitted, only the latest; removing a
-    delete marker (undelete) and permanently deleting the latest version are
-    not emitted;
+  * (e) in a versioned bucket intermediate versions that appear and are
+    superseded within one poll are not emitted, only the latest; (f) removing
+    a delete marker (undelete) and permanently deleting the latest version
+    are not emitted;
   * a GetObject that fails for another reason than the object having been
     deleted, for example an object archived to Glacier or Deep Archive,
     stops the source with that error.
@@ -203,6 +233,9 @@ The connector goes through two modes.
 
 These stop the source at `Open`, with the code in the error:
 
+- `s3.source.listing_lossy`: the source runs in listing mode (`mode: listing`, the default) without
+  `cdc.allowLossyListing: true`. Listing mode loses change events (limits b, c, e and f in "Change Data Capture").
+  Use `mode: notifications`, or set `cdc.allowLossyListing: true` to accept the loss.
 - `s3.source.multipart_listing_denied`: `cdc.multipartHold` is `true` (the default) and listing in-progress multipart
   uploads under the prefix was denied. Without that listing an upload that runs longer than `lookbackPeriod` can be
   missed. Grant `s3:ListBucketMultipartUploads`, or set `cdc.multipartHold: false` together with
@@ -868,6 +901,19 @@ pipelines:
           # Type: string
           # Required: no
           aws.secretAccessKey: ""
+          # UNSAFE, can lose change events. Change capture in listing mode (the
+          # default mode) misses, with no error: (b) an object that becomes
+          # visible later than lookbackPeriod after its LastModified (replica
+          # lag, a slow PUT, a restore); (c) an identical re-put within the same
+          # second; (e) in a versioned bucket, intermediate versions written
+          # within one poll (only the latest is emitted); (f) an undelete, or a
+          # permanent delete of the latest version. Open refuses listing mode
+          # with the error code s3.source.listing_lossy unless this is true. Use
+          # mode: notifications for lossless change capture
+          # (ConduitIO/conduit-connector-s3#1183).
+          # Type: bool
+          # Required: no
+          cdc.allowLossyListing: "false"
           # UNSAFE, can lose data. A multipart upload older than
           # cdc.maxPendingUploadAge that the source cannot track is refused by
           # default: the source stops with the error code
@@ -940,13 +986,17 @@ pipelines:
           # fit cdc.maxEarlyObjects, the rest when they settle, so this is also
           # the maximum extra latency on a busy bucket. Positions resume exactly
           # whatever the value. 30s or more is supported; 1s to 29s is
-          # deprecated (a warning; rejected in a later release); 0 is accepted
-          # but lossy for late-visible objects; above 24h is rejected.
+          # deprecated (a warning; rejected in a later release); above 24h is
+          # rejected. Any value, 0 included, is lossy for an object visible
+          # later than this: listing mode needs cdc.allowLossyListing (see
+          # there).
           # Type: duration
           # Required: no
           lookbackPeriod: "5m"
           # How the source finds new objects. listing (the default) lists the
-          # bucket every pollingPeriod. notifications reads S3 event
+          # bucket every pollingPeriod; it can miss change events (see
+          # cdc.allowLossyListing) and Open refuses it unless
+          # cdc.allowLossyListing is true. notifications reads S3 event
           # notifications from an SQS queue and reconciles against the bucket
           # listing (see "Notification mode").
           # Type: string

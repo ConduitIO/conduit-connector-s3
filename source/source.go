@@ -97,6 +97,19 @@ func (s *Source) Open(ctx context.Context, rp opencdc.Position) error {
 			"set %s back to true (the default; needs s3:ListBucketMultipartUploads), or set %s=true as well to accept the loss",
 			ErrMultipartHoldDisabled, ConfigKeyMultipartHold, ConfigKeyLookbackPeriod, ConfigKeyMultipartHold, ConfigKeyAllowMissedUploads)
 	}
+	// Invariant 3: listing-mode change capture misses change events with no
+	// error (limits b, c, e and f, see ErrListingLossy). It runs only when the
+	// operator accepted that by name.
+	// guard: listing-lossy-refused tests=^TestOpen_ListingLossy$
+	if s.config.Mode != ModeNotifications {
+		if !s.config.AllowLossyListing {
+			return fmt.Errorf("%w: %s", ErrListingLossy, listingLossyMessage(s.config.LookbackPeriod)+
+				"; use "+ConfigKeyMode+": "+ModeNotifications+" for lossless change capture, or set "+ConfigKeyAllowLossyListing+"=true to accept the loss (ConduitIO/conduit-connector-s3#1183)")
+		}
+		sdk.Logger(ctx).Error().Str("code", ErrListingLossy.Error()).Dur(ConfigKeyLookbackPeriod, s.config.LookbackPeriod).
+			Msg(ConfigKeyAllowLossyListing + " is true: " + listingLossyMessage(s.config.LookbackPeriod) + "; these change events are lost without an error. " +
+				ConfigKeyMode + ": " + ModeNotifications + " captures them (ConduitIO/conduit-connector-s3#1183)")
+	}
 	s.logLookbackWarnings(ctx)
 	if err := checkBucketName(s.config.AWSBucket); err != nil {
 		return err
@@ -204,6 +217,26 @@ func (s *Source) Ack(ctx context.Context, position opencdc.Position) error {
 // not support listing-based change capture.
 var ErrStoreUnsupported = errors.New("s3.source.store_unsupported")
 
+// ErrListingLossy is the stable error code of a source in listing mode (the
+// default) without cdc.allowLossyListing. Listing-based change capture misses
+// change events silently, so Open refuses it unless the operator accepts the
+// loss by name; mode: notifications is the lossless alternative.
+var ErrListingLossy = errors.New("s3.source.listing_lossy")
+
+// listingLossyMessage names what listing-mode change capture misses. The
+// letters match the limits listed in the README and in
+// ConduitIO/conduit-connector-s3#1150 and #1183.
+func listingLossyMessage(lookback time.Duration) string {
+	b := fmt.Sprintf("(b) an object that becomes visible later than %s (%v) after its LastModified, through replica lag, a slow PUT or a restore, is never delivered", ConfigKeyLookbackPeriod, lookback)
+	if lookback == 0 {
+		b = fmt.Sprintf("(b) with %s 0, any object that becomes visible after its LastModified (replica lag, a slow PUT, a restore) can be missed", ConfigKeyLookbackPeriod)
+	}
+	return "listing-mode change capture misses change events: " + b +
+		"; (c) an identical re-put of an object within the same second is not seen" +
+		"; (e) in a versioned bucket, versions written and superseded within one poll are collapsed to the latest" +
+		"; (f) an undelete (a removed delete marker) and a permanent delete of the latest version are not emitted"
+}
+
 // ErrMultipartHoldDisabled is the stable error code of a source configured
 // with cdc.multipartHold=false and without cdc.allowMissedUploads.
 var ErrMultipartHoldDisabled = errors.New("s3.source.multipart_hold_disabled")
@@ -225,8 +258,8 @@ func (s *Source) logLookbackWarnings(ctx context.Context) {
 	log := sdk.Logger(ctx).Warn().Dur(ConfigKeyLookbackPeriod, lb)
 	switch {
 	case lb == 0:
-		log.Str("code", "s3.source.lookback_short").
-			Msg("lookbackPeriod is 0: an object that becomes visible in listings after its LastModified (replication lag, a slow PUT) can be missed; only multipart uploads are covered. Exact resume is not claimed for this setting")
+		// Covered by the error-level line of cdc.allowLossyListing, without
+		// which Open refuses listing mode.
 	case lb < MinExactLookback:
 		log.Str("code", "s3.source.lookback_short").Dur("supported_minimum", MinExactLookback).
 			Msg("lookbackPeriod below 30s is deprecated and will be rejected in a later release: it gives almost no tolerance for late-visible objects (the store's Date is rounded down by up to a second, and a listing takes time of its own)")

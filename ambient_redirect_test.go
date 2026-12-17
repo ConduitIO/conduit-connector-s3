@@ -183,6 +183,7 @@ func openSource(ctx context.Context, t *testing.T, cfg map[string]string) error 
 	// These tests are about credentials and redirects, not versioning; the
 	// MinIO bucket here is unversioned.
 	cfg["cdc.allowUnversionedBucket"] = "true"
+	cfg["cdc.allowLossyListing"] = "true" // listing mode; see TestOpen_ListingLossy
 	src := sdk.NewSourcePlugin(s3.Connector.NewSource(), pconnector.PluginConfig{}, spec.SourceParams)
 	if _, err := src.Configure(ctx, pconnector.SourceConfigureRequest{Config: cfg}); err != nil {
 		return err

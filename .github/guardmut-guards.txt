@@ -14,6 +14,7 @@ delete-after-final-ack
 empty-object-counts-as-done
 foreign-object-stops
 last-record-carries-object-position
+listing-lossy-refused
 listing-refuses-notification-position
 mode-switch-requires-reset
 multipart-hold-off-refused
