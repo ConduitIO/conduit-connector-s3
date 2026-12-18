@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"strings"
 	"testing"
 
 	"github.com/conduitio/conduit-commons/opencdc"
@@ -175,4 +176,29 @@ func TestSecurityLake_RecordTooLargeRefusedAtItsIndex(t *testing.T) {
 	is.True(errors.As(err, &re))
 	is.Equal(re.Index, 2)
 	is.Equal(len(w.written), 2) // the two groups before it, nothing of the big record
+}
+
+// TestSecurityLake_BeforeImage: an OCSF event row has no place for a before
+// image, so a record that carries one is refused at its index with
+// s3.destination.before_image_unrepresentable (#1030), and written without
+// it only when format.allowBeforeImageLoss accepts the loss.
+func TestSecurityLake_BeforeImage(t *testing.T) {
+	is := is.New(t)
+	w := &fakeWriter{}
+	d := lakeDest(t, w)
+	rs := []opencdc.Record{lakeRec(0, 15, lakeAccount, 0), lakeRec(1, 15, lakeAccount, 0)}
+	rs[1].Operation = opencdc.OperationUpdate
+	rs[1].Payload.Before = rs[0].Payload.After
+	n, err := d.Write(context.Background(), rs)
+	is.Equal(n, 1)
+	var re *format.RecordError
+	is.True(errors.As(err, &re))
+	is.Equal(re.Index, 1)
+	is.True(strings.Contains(err.Error(), format.CodeBeforeImageUnrepresentable))
+
+	d = lakeDest(t, &fakeWriter{})
+	d.encoder.AllowBeforeImageLoss = true
+	n, err = d.Write(context.Background(), rs)
+	is.NoErr(err)
+	is.Equal(n, 2)
 }

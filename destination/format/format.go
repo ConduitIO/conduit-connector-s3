@@ -71,6 +71,10 @@ const (
 	ConfigKeyBytearrayExtension = "format.bytearray.extension"
 	ConfigKeyCompression        = "compression"
 	ConfigKeyParquetTyped       = "format.parquet.typed"
+	// ConfigKeyAllowBeforeImageLoss is the opt-in that lets a layout that
+	// cannot store a record's before image (format bytearray, layout
+	// security-lake) write the record without it.
+	ConfigKeyAllowBeforeImageLoss = "format.allowBeforeImageLoss"
 )
 
 // Stable error codes of records the encoders refuse. They start the error
@@ -82,6 +86,10 @@ const (
 	// CodeInvalidUTF8: format json got bytes that are not valid UTF-8, which
 	// a JSON string cannot hold without replacing them.
 	CodeInvalidUTF8 = "s3.destination.invalid_utf8"
+	// CodeBeforeImageUnrepresentable refuses a record that carries a before
+	// image (Payload.Before) the configured format or layout cannot store,
+	// unless format.allowBeforeImageLoss is set.
+	CodeBeforeImageUnrepresentable = "s3.destination.before_image_unrepresentable"
 )
 
 const (
@@ -149,6 +157,9 @@ type Encoder struct {
 	// not give this record a typed schema (none, or one with no exact
 	// Parquet type).
 	TypedRefusal *typedparquet.Error
+	// AllowBeforeImageLoss writes records whose before image the format
+	// cannot store (bytearray) without it instead of refusing them.
+	AllowBeforeImageLoss bool
 }
 
 // NewEncoder validates the format options and returns the encoder. separator
@@ -312,10 +323,18 @@ func (e Encoder) Check(r opencdc.Record) error {
 				"drop such records before the destination with a filter processor, or use format json or parquet, which store the operation",
 				CodeNullValue, r.Operation)
 		}
+		// Invariant 6: bytearray stores only the payload bytes, so a before
+		// image would be dropped without a trace. Refuse the record unless
+		// the loss is accepted by name.
+		// guard: bytearray-before-image tests=TestEncoder_BeforeImage pkgs=./destination/format
+		if HasBeforeImage(r) && !e.AllowBeforeImageLoss {
+			return BeforeImageError("format bytearray", r)
+		}
 	case JSON:
 		for name, b := range map[string][]byte{
 			"key":      dataBytes(r.Key),
 			"payload":  dataBytes(r.Payload.After),
+			"before":   dataBytes(r.Payload.Before),
 			"position": r.Position,
 		} {
 			if !utf8Valid(b) {
@@ -390,6 +409,21 @@ func (e Encoder) encode(records []opencdc.Record) ([]byte, error) {
 // took the destination down on the first delete (#1030) before the batch was
 // written, so nothing was acked and the pipeline could not make progress.
 // Before images are not stored by either format (documented limitation).
+// HasBeforeImage reports whether the record carries a before image: a
+// Payload.Before that is not empty.
+func HasBeforeImage(r opencdc.Record) bool {
+	return len(dataBytes(r.Payload.Before)) > 0
+}
+
+// BeforeImageError is the refusal of a record whose before image the named
+// format or layout cannot store.
+func BeforeImageError(what string, r opencdc.Record) error {
+	return fmt.Errorf("%s: %s cannot store the before image (Payload.Before) of this %s record, and writing it without "+
+		"would drop the old row without an error; use format json or parquet, which store it, remove Payload.Before with a "+
+		"processor before the destination, or set %s: true to write the record without it",
+		CodeBeforeImageUnrepresentable, what, r.Operation, ConfigKeyAllowBeforeImageLoss)
+}
+
 func dataString(d opencdc.Data) string {
 	return string(dataBytes(d))
 }

@@ -99,6 +99,14 @@ type Config struct {
 	// coerced. Only with format parquet.
 	ParquetTyped bool `json:"format.parquet.typed" default:"false"`
 
+	// UNSAFE: drops the before image of updates and deletes. Format json and
+	// parquet store a record's before image (Payload.Before); format
+	// bytearray and layout security-lake cannot, and refuse a record that
+	// carries one with s3.destination.before_image_unrepresentable. Set this
+	// to true to write such records without their before image; Open then
+	// logs one error-level line.
+	AllowBeforeImageLoss bool `json:"format.allowBeforeImageLoss" default:"false"`
+
 	// Server-side encryption to request for every object written: AES256
 	// (SSE-S3), aws:kms (SSE-KMS) or aws:kms:dsse (DSSE-KMS). Leave empty to
 	// send no encryption header, so the bucket's default encryption applies
@@ -278,6 +286,7 @@ func (c *Config) Encoder() (format.Encoder, error) {
 			format.ConfigKeyParquetTyped, c.Format, config.ErrInvalidParameterValue)
 	}
 	e.ParquetTyped = c.ParquetTyped
+	e.AllowBeforeImageLoss = c.AllowBeforeImageLoss
 	return e, nil
 }
 

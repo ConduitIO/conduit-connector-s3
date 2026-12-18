@@ -524,10 +524,14 @@ specification:
     ### Formats
 
     - `json`: one JSON object per line with `Operation`, `Position`, `Payload`,
-      `Key` and `Metadata`; payload and key are JSON strings. A record whose key,
-      payload, position or metadata is not valid UTF-8 is refused with the error
+      `Key` and `Metadata`, and `Before` when the record carries a before image
+      (`Payload.Before`, the old row of an update or delete); payload, before
+      and key are JSON strings. A record whose key, payload, before image,
+      position or metadata is not valid UTF-8 is refused with the error
       `s3.destination.invalid_utf8` instead of being stored with replaced bytes.
-    - `parquet`: the same fields as string columns. With
+    - `parquet`: the same fields as string columns. An object in which any
+      record carries a before image has one more column, `before` (null for
+      records without one); other objects are unchanged. With
       `format.parquet.typed: true`, the payload is a typed column instead (see
       below).
     - `bytearray`: the payload bytes of every record, unchanged, each followed
@@ -539,7 +543,13 @@ specification:
       empty Kafka value cannot be told apart from it and is refused too. The
       separator is not escaped inside payloads: a payload that contains it
       cannot be split back unambiguously (as with Kafka Connect's
-      `ByteArrayFormat`).
+      `ByteArrayFormat`). Bytearray cannot store a before image: a record that
+      carries one is refused with `s3.destination.before_image_unrepresentable`
+      unless `format.allowBeforeImageLoss: true` accepts writing it without its
+      old row. The same applies to `layout: security-lake`.
+
+    Up to v0.17.0 no format stored the before image: the old row of every
+    update and delete that carried one was dropped without an error (#1030).
 
     `compression` is `none` or `gzip` for `json` and `bytearray` (gzip appends
     `.gz` to the extension and sets the content type to `application/gzip`), and
@@ -556,7 +566,10 @@ specification:
     metadata, resolved in Conduit's schema registry. The payload must be decoded
     with its schema, which the SDK does by default
     (`sdk.schema.extract.payload.enabled`). Records with different payload
-    schemas go to different objects. A delete has a null payload.
+    schemas go to different objects. A delete has a null payload. An object in
+    which any record carries a before image has a `before` column of the same
+    type as `payload` (null for records without one); a before image that is
+    raw bytes is refused with `s3.destination.parquet_payload_not_structured`.
 
     | Avro | Parquet (Arrow) |
     | --- | --- |
@@ -1349,6 +1362,17 @@ specification:
           Open logs s3.destination.conditional_writes_off.
         type: bool
         default: "true"
+        validations: []
+      - name: format.allowBeforeImageLoss
+        description: |-
+          UNSAFE: drops the before image of updates and deletes. Format json and
+          parquet store a record's before image (Payload.Before); format
+          bytearray and layout security-lake cannot, and refuse a record that
+          carries one with s3.destination.before_image_unrepresentable. Set this
+          to true to write such records without their before image; Open then
+          logs one error-level line.
+        type: bool
+        default: "false"
         validations: []
       - name: format.bytearray.extension
         description: |-

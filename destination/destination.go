@@ -107,6 +107,10 @@ func (d *Destination) Open(ctx context.Context) error {
 		return err
 	}
 	d.encoder = enc
+	if enc.AllowBeforeImageLoss && (enc.Format == format.ByteArray || d.config.Layout == LayoutSecurityLake) {
+		sdk.Logger(ctx).Error().Str("code", format.CodeBeforeImageUnrepresentable).
+			Msgf("%s is set: the before image (Payload.Before) of updates and deletes is dropped without an error", format.ConfigKeyAllowBeforeImageLoss)
+	}
 
 	// initializing the writer
 	w, err := writer.NewS3(ctx, &writer.S3Config{
