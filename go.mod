@@ -5,7 +5,7 @@ go 1.26.11
 require (
 	github.com/apache/arrow-go/v18 v18.9.0
 	github.com/aws/aws-sdk-go-v2 v1.50.0
-	github.com/aws/aws-sdk-go-v2/config v1.33.30
+	github.com/aws/aws-sdk-go-v2/config v1.34.0
 	github.com/aws/aws-sdk-go-v2/credentials v1.22.0
 	github.com/aws/aws-sdk-go-v2/feature/ec2/imds v1.20.14
 	github.com/aws/aws-sdk-go-v2/service/eventbridge v1.57.0
