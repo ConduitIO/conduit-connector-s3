@@ -59,10 +59,20 @@ func sourceConfig(endpoint string) map[string]string {
 	}
 }
 
-// SDK v0.18.4 waits for Read in Teardown and refuses to run the connector's
-// Teardown when Read does not return within 30 s of its context ending. Read
-// blocked in the snapshot listing returns as soon as its context ends, and
-// Teardown then returns too, with the real middleware chain around the source.
+// Read blocked in the snapshot listing returns as soon as its context ends,
+// and Teardown then returns too, with the real middleware chain around the
+// source.
+//
+// The source pins sdk.batch.size and sdk.batch.delay to 0, so by default the
+// SDK runs it in passthrough mode: there is no read-ahead goroutine, and the
+// adapter calls Read directly. In that mode SDK v0.18.4's 30 s reader wait and
+// sdk.source.reader_not_stopped cover only Open, not Read
+// (ConduitIO/conduit-connector-sdk#453). At stop the adapter cancels the Read
+// context, waits up to 1 min for Run, and then calls the connector's Teardown
+// even if Read is still running. So what keeps Teardown from running beside
+// Read is Read honouring its context, which is what this test checks: the
+// test cancels the Read context itself, as the adapter does, and does not rely
+// on Teardown to do it.
 func TestTeardown_WhileReadIsBlockedInTheSnapshotListing(t *testing.T) {
 	is := is.New(t)
 	store := &hangingList{}
