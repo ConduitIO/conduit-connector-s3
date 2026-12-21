@@ -25,10 +25,12 @@ import (
 	"github.com/matryer/is"
 )
 
-// SDK v0.18.4 makes Source.Teardown wait for the reader and returns
+// The SDK's Teardown waits for the reader and returns
 // sdk.source.reader_not_stopped, skipping the connector's Teardown, when it
-// does not stop. These tests pin that Stop leaves nothing running behind it
-// and never waits on a call that ignores the stop.
+// does not stop: since v0.18.4 with read-ahead batching, and since v0.18.5 in
+// passthrough too, which is this connector's default
+// (ConduitIO/conduit-connector-sdk#453). These tests pin that Stop leaves
+// nothing running behind it and never waits on a call that ignores the stop.
 
 // hungVisibilitySQS blocks ChangeMessageVisibility until the call's context
 // ends, as an unreachable SQS endpoint does.
