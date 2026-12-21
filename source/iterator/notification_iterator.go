@@ -645,6 +645,13 @@ func (n *NotificationIterator) deleteIfDone(ctx context.Context, id string) {
 // from the first receive, of which the time already spent counts (N4).
 func (n *NotificationIterator) extend() {
 	defer close(n.done)
+	// The extension calls end with Stop. Stop waits for this goroutine, and
+	// the SDK's Teardown waits for Stop, so a call that outlived the stop (an
+	// unreachable SQS endpoint) would keep Teardown from returning.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// guard: extend-ctx-ends-on-stop tests=TestNotification_StopEndsAHungVisibilityExtension
+	n.cancelOnStop(ctx, cancel)
 	t := time.NewTicker(n.cfg.Visibility / 2)
 	defer t.Stop()
 	for {
@@ -667,13 +674,24 @@ func (n *NotificationIterator) extend() {
 		}
 		n.mu.Unlock()
 		for _, e := range todo {
-			if _, err := n.sqs.ChangeMessageVisibility(context.Background(), &sqs.ChangeMessageVisibilityInput{
+			if _, err := n.sqs.ChangeMessageVisibility(ctx, &sqs.ChangeMessageVisibilityInput{
 				QueueUrl: aws.String(e.q), ReceiptHandle: aws.String(e.h), VisibilityTimeout: e.secs,
 			}); err != nil {
 				n.log.Debug().Err(err).Str("message_id", e.id).Msg("could not extend a notification's visibility; if it reappears it is recognized and not read again")
 			}
 		}
 	}
+}
+
+// cancelOnStop cancels the extender's calls when Stop closes n.stop.
+func (n *NotificationIterator) cancelOnStop(ctx context.Context, cancel context.CancelFunc) {
+	go func() {
+		select {
+		case <-n.stop:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
 }
 
 // visibilityFor is the next extension in seconds: want, cut to what is left

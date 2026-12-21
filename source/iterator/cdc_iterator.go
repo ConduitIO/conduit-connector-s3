@@ -246,11 +246,17 @@ func (w *CDCIterator) NextObject(ctx context.Context) (Object, error) {
 	}
 }
 
+// Stop ends the poll goroutine and waits for it. Killing the tomb cancels the
+// context of the listing in flight, so the wait is short. The SDK's Teardown
+// returns once the connector's Teardown does, and must not leave a listing
+// running behind it.
 func (w *CDCIterator) Stop() {
 	if w.ticker != nil {
 		w.ticker.Stop()
 	}
 	w.tomb.Kill(errors.New("cdc iterator is stopped"))
+	// guard: cdc-stop-waits tests=TestCDC_StopWaitsForThePollGoroutine
+	_ = w.tomb.Wait() // the stop reason is not an error of Stop
 }
 
 // State returns the current (S, E, R). Tests and the handoff use it.

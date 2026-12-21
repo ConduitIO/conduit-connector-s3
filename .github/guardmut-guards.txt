@@ -8,11 +8,13 @@ assume-role-needs-static-keys
 assume-role-refresh-coded
 assume-role-verified-at-open
 bytearray-before-image
+cdc-stop-waits
 conditional-write-probe
 cursor-inside-object
 cursor-needs-reader
 delete-after-final-ack
 empty-object-counts-as-done
+extend-ctx-ends-on-stop
 foreign-object-stops
 json-before-image
 last-record-carries-object-position
