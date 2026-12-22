@@ -75,8 +75,8 @@ github.com/aws/aws-sdk-go-v2/internal/endpoints/v2 v2.8.19/go.mod h1:S94UR9WHx1p
 github.com/aws/aws-sdk-go-v2/internal/ini v1.1.1/go.mod h1:Zy8smImhTdOETZqfyn01iNOe0CNggVbPjCajyaz6Gvg=
 github.com/aws/aws-sdk-go-v2/internal/v4a v1.5.19 h1:zcdMrup6257dWZ7NJJ3/a6e0M1uB4nAO/5dxLE18/zY=
 github.com/aws/aws-sdk-go-v2/internal/v4a v1.5.19/go.mod h1:K6c7OLSfgNbxGUsFdBXNFuzpWHiFeLSfJXLcxkDxXlA=
-github.com/aws/aws-sdk-go-v2/service/eventbridge v1.57.0 h1:ycVKmIzrxoj0K02pBlx7xmBcUN872KBPpcLcRFOVAK4=
-github.com/aws/aws-sdk-go-v2/service/eventbridge v1.57.0/go.mod h1:7moYvY7VALFtRylEklzfYuEz79cnFL1ega3VFvC+8Ag=
+github.com/aws/aws-sdk-go-v2/service/eventbridge v1.57.2 h1:CUH5o3mWe8ckjvIy8a1EsP0K2dkJoy7sj6oc408Pszs=
+github.com/aws/aws-sdk-go-v2/service/eventbridge v1.57.2/go.mod h1:FdtHUuClRBHSQRL9qV5eEzzCbIk3tBkkfpOZD4xPaBU=
 github.com/aws/aws-sdk-go-v2/service/internal/accept-encoding v1.2.1/go.mod h1:v33JQ57i2nekYTA70Mb+O18KeH4KqhdqxTJZNK1zdRE=
 github.com/aws/aws-sdk-go-v2/service/internal/accept-encoding v1.13.31 h1:N7DGOwXDeJ5kafYVxxDS6QAHn3Oa2vIMco1tbzQrJ40=
 github.com/aws/aws-sdk-go-v2/service/internal/accept-encoding v1.13.31/go.mod h1:2ZxgJ1HqSWB4X12KmW0aq7hySBYy6T6gJJD5FTBvTFI=
