@@ -156,7 +156,11 @@ func writeOneRecord(ctx context.Context, t *testing.T, cfg map[string]string) st
 	defer func() {
 		close(stream.reqs)
 		select {
-		case <-runDone:
+		case err := <-runDone:
+			// Run's error once the stream closes is not what this helper checks.
+			if err != nil {
+				t.Logf("destination Run returned: %v", err)
+			}
 		case <-time.After(10 * time.Second):
 			t.Error("destination Run did not stop")
 		}

@@ -239,7 +239,11 @@ func (h *harness) start() *conduitProc {
 func (h *harness) kill(p *conduitProc) {
 	_ = syscall.Kill(-p.cmd.Process.Pid, syscall.SIGKILL)
 	select {
-	case <-p.done:
+	case err := <-p.done:
+		// A non-nil exit error is expected after SIGKILL.
+		if err != nil {
+			h.t.Logf("conduit exited after SIGKILL: %v", err)
+		}
 	case <-time.After(30 * time.Second):
 		h.t.Fatalf("conduit did not die after SIGKILL")
 	}
@@ -517,7 +521,11 @@ func (h *harness) stopGracefully(final *conduitProc) {
 	t := h.t
 	_ = final.cmd.Process.Signal(syscall.SIGTERM)
 	select {
-	case <-final.done:
+	case err := <-final.done:
+		// Only the 60s bound is checked here (invariant 7), not the exit status.
+		if err != nil {
+			t.Logf("conduit exited after SIGTERM: %v", err)
+		}
 	case <-time.After(60 * time.Second):
 		t.Errorf("conduit did not stop within 60s of SIGTERM (invariant 7); known bounded 60s SDK stall when the last record exactly fills a batch (30000 lines at batch 50 always do), ConduitIO/conduit#3092, fixed by conduit-connector-sdk#414 (v0.16.1)")
 		h.kill(final)
